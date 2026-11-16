@@ -6,17 +6,20 @@
   <title>OsClauss · Financeiro</title>
   <!-- VERSÃO DOS ARQUIVOS: troque a cada publicação para o navegador baixar o código novo
        (o GitHub Pages deixa os arquivos em cache por até 10 minutos). -->
-  <link rel="stylesheet" href="assets/css/style.css?v=20261029-1">
+  <link rel="stylesheet" href="assets/css/style.css?v=20261115-1">
   <script type="importmap">
   {
     "imports": {
-      "./assets/js/app.js": "./assets/js/app.js?v=20261029-1",
-      "./assets/js/supabase-client.js": "./assets/js/supabase-client.js?v=20261029-1",
-      "./assets/js/utils.js": "./assets/js/utils.js?v=20261029-1",
-      "./assets/js/brapi.js": "./assets/js/brapi.js?v=20261029-1",
-      "./assets/js/p1-gastos.js": "./assets/js/p1-gastos.js?v=20261029-1",
-      "./assets/js/p2-cartoes.js": "./assets/js/p2-cartoes.js?v=20261029-1",
-      "./assets/js/p3-carteira.js": "./assets/js/p3-carteira.js?v=20261029-1"
+      "./assets/js/app.js": "./assets/js/app.js?v=20261115-1",
+      "./assets/js/supabase-client.js": "./assets/js/supabase-client.js?v=20261115-1",
+      "./assets/js/utils.js": "./assets/js/utils.js?v=20261115-1",
+      "./assets/js/brapi.js": "./assets/js/brapi.js?v=20261115-1",
+      "./assets/js/p1-gastos.js": "./assets/js/p1-gastos.js?v=20261115-1",
+      "./assets/js/p2-cartoes.js": "./assets/js/p2-cartoes.js?v=20261115-1",
+      "./assets/js/p3-carteira.js": "./assets/js/p3-carteira.js?v=20261115-1",
+      "./assets/js/p4-lancamentos.js": "./assets/js/p4-lancamentos.js?v=20261115-1",
+      "./assets/js/p5-dizimo.js": "./assets/js/p5-dizimo.js?v=20261115-1",
+      "./assets/js/ui.js": "./assets/js/ui.js?v=20261115-1"
     }
   }
   </script>
@@ -93,6 +96,8 @@
       <button class="pg active" onclick="setPage('p1',this)">📋 Gastos & Salários</button>
       <button class="pg" onclick="setPage('p2',this)">💳 Cartões</button>
       <button class="pg" onclick="setPage('p3',this)">📈 Carteira & Aportes</button>
+      <button class="pg" onclick="setPage('p4',this)">✍️ Lançamentos</button>
+      <button class="pg" onclick="setPage('p5',this)">🙏 Dízimo & Oferta</button>
     </nav>
 
     <!-- Filtro de período -->
@@ -109,12 +114,14 @@
     <div id="p1" class="page-content"></div>
     <div id="p2" class="page-content" style="display:none"></div>
     <div id="p3" class="page-content" style="display:none"></div>
+    <div id="p4" class="page-content" style="display:none"></div>
+    <div id="p5" class="page-content" style="display:none"></div>
   </main>
 
 </div>
 
 <!-- Scripts (ES modules) -->
-<script type="module" src="assets/js/app.js?v=20261029-1"></script>
+<script type="module" src="assets/js/app.js?v=20261115-1"></script>
 
 </body>
 </html>

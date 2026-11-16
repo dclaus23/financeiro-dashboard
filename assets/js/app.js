@@ -3,6 +3,11 @@ import { mesNome, killCharts, isHidden, setHideValues } from './utils.js';
 import { render as renderP1 } from './p1-gastos.js';
 import { render as renderP2 } from './p2-cartoes.js';
 import { render as renderP3 } from './p3-carteira.js';
+import { render as renderP4 } from './p4-lancamentos.js';
+import { render as renderP5 } from './p5-dizimo.js';
+
+// Páginas de lançamento têm seletor de mês próprio (qualquer mês, inclusive futuros)
+const PAGINAS_LANC = ['p4', 'p5'];
 
 let _disponiveis = [];    // 'AAAA-MM' com dados para a página atual
 let _ano  = null;         // 'AAAA'
@@ -141,12 +146,18 @@ window.setPage = async (page, el) => {
   document.getElementById(page).style.display = 'block';
   killCharts();
   setDot('spin', 'Carregando...');
-  try { await carregarDisponiveis(); } catch (err) { console.error(err); }
+  if (!PAGINAS_LANC.includes(page)) { try { await carregarDisponiveis(); } catch (err) { console.error(err); } }
   await renderPage();
 };
 
 async function renderPage() {
   setDot('spin', 'Carregando...');
+  document.body.classList.toggle('pag-lanc', PAGINAS_LANC.includes(_page));
+  if (PAGINAS_LANC.includes(_page)) {
+    try { await (_page === 'p4' ? renderP4() : renderP5()); setDot('ok', 'Atualizado'); }
+    catch (err) { setDot('err', 'Erro ao carregar'); console.error(err); }
+    return;
+  }
   try {
     if (!_disponiveis.length) { setDot('err', 'Sem dados para esta página'); _semDadosPagina(); return; }
     const sel = montarSelecao(_ano, _mes === 'ano' ? null : _mes, _disponiveis);
