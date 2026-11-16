@@ -1,7 +1,7 @@
 import { sb, selectTodos } from './supabase-client.js';
 import { fmt, num } from './utils.js';
 import {
-  CORTE_PAINEL, nomeMes, somaMes, getMesLanc, podeEditarMes, seletorMesHTML, ligarSeletorMes,
+  CORTE_PAINEL, nomeMes, somaMes, getMesLanc, setMesLanc, podeEditarMes, seletorMesHTML, ligarSeletorMes,
   esc, parseValor, valorInput, aviso, abrirModal, confirmar, ehAdmin,
   carregarListas, opcoes, TIPOS_LISTA, selectLista, ligarSelectsLista, lerForm, baixarBackup, novaOpcao,
 } from './ui.js';
@@ -15,6 +15,8 @@ let _admin = false;
 let _dados = { gastos: [], cartoes: [], salarios: [] };
 let _filtroCartao = null;
 let _tipoLista = 'categoria';
+let _busca = { texto: '', todos: false };   // busca por descrição ou valor
+let _cacheTodos = {};                        // tabela → linhas de todos os meses (carregado sob demanda)
 
 const hoje = () => new Date().toISOString().slice(0, 10);
 const dataBR = d => d ? d.split('-').reverse().join('/') : '';
@@ -33,6 +35,7 @@ export async function render() {
     selectTodos(() => sb.from('salarios').select('*').eq('ano_mes', am).order('responsavel').order('descricao').order('id')),
   ]);
   _dados = { gastos: g, cartoes: c, salarios: s };
+  _cacheTodos = {};
   if (_filtroCartao && !c.some(r => r.cartao === _filtroCartao)) _filtroCartao = null;
 
   const editavel = podeEditarMes(am);
@@ -56,7 +59,10 @@ export async function render() {
   </div>`;
 
   ligarSeletorMes('mesLanc4', render);
-  el.querySelectorAll('.lanc-tab').forEach(b => b.addEventListener('click', () => { _aba = b.dataset.aba; render(); }));
+  el.querySelectorAll('.lanc-tab').forEach(b => b.addEventListener('click', () => {
+    if (_aba !== b.dataset.aba) _busca = { texto: '', todos: false };
+    _aba = b.dataset.aba; render();
+  }));
   document.getElementById('btnBackup').addEventListener('click', abrirBackup);
 
   const corpo = document.getElementById('lancCorpo');
@@ -122,6 +128,90 @@ function exigir(o, campos) {
   for (const [k, rot] of campos) if (o[k] == null || o[k] === '') throw new Error(`Preencha: ${rot}`);
 }
 
+
+// ─── Busca por descrição ou valor ─────────────────────────────────────────────
+// Texto: procura em descrição, categoria, responsável, cartão e observação (sem
+// diferenciar acentos/maiúsculas; várias palavras = todas precisam aparecer).
+// Número (ex.: "89,64", "89.64", "1.234,56", "89"): procura pelo valor da
+// parcela/total — igual, ou começando com os dígitos digitados.
+const norm = s => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+const ehNumero = t => /^[-\s]*(r\$)?\s*[\d.,]+$/i.test(t.trim());
+const valorTxt = v => v == null ? '' : Number(v).toFixed(2).replace('.', ',');
+
+function casaBusca(r, texto, camposTxt, camposVal) {
+  const t = texto.trim();
+  if (!t) return true;
+  if (ehNumero(t)) {
+    const n = parseValor(t);
+    const digitado = t.replace(/[^\d,.-]/g, '');
+    return camposVal.some(c => {
+      const v = r[c];
+      if (v == null) return false;
+      if (n != null && Math.abs(Math.abs(Number(v)) - Math.abs(n)) < 0.005) return true;
+      // parcial: "89" acha 89,64 · "89,6" acha 89,64
+      const vt = valorTxt(Math.abs(Number(v)));
+      const dt = digitado.replace(/\./g, '').replace('-', '');
+      return dt.length >= 2 && vt.startsWith(dt);
+    });
+  }
+  const alvo = norm(camposTxt.map(c => r[c]).join(' '));
+  return norm(t).split(/\s+/).every(p => alvo.includes(p));
+}
+
+function buscaBarHTML(placeholder) {
+  return `<div class="busca-bar">
+    <div class="busca-inp"><span aria-hidden="true">🔎</span>
+      <input type="search" id="buscaTxt" value="${esc(_busca.texto)}" placeholder="${esc(placeholder)}" autocomplete="off" aria-label="Buscar">
+      ${_busca.texto ? '<button class="busca-x" id="buscaLimpar" aria-label="Limpar busca">✕</button>' : ''}</div>
+    <label class="busca-todos"><input type="checkbox" id="buscaTodos" ${_busca.todos ? 'checked' : ''}> Todos os meses</label>
+    <span class="busca-res" id="buscaRes"></span>
+  </div>`;
+}
+
+function ligarBusca(redesenhar) {
+  const inp = document.getElementById('buscaTxt');
+  let t = null;
+  inp.addEventListener('input', () => {
+    clearTimeout(t);
+    t = setTimeout(() => { _busca.texto = inp.value; redesenhar(); }, 150);
+  });
+  document.getElementById('buscaTodos').addEventListener('change', e => { _busca.todos = e.target.checked; redesenhar(); });
+  document.getElementById('buscaLimpar')?.addEventListener('click', () => { _busca.texto = ''; inp.value = ''; redesenhar(); inp.focus(); });
+}
+
+async function linhasTodosMeses(tabela) {
+  if (!_cacheTodos[tabela]) _cacheTodos[tabela] = await selectTodos(() =>
+    sb.from(tabela).select('*').order('ano_mes', { ascending: false }).order('id'));
+  return _cacheTodos[tabela];
+}
+
+// Resultado em todos os meses: lista só para consulta, com botão para ir ao mês
+function listaTodosMesesHTML(rows, { titulo, valor, status, statusCampo, meta }) {
+  const LIM = 200;
+  return rows.slice(0, LIM).map(r => itemHTML({
+    id: r.id, titulo: titulo(r), valor: valor(r), status: r[status], statusCampo, editavel: false,
+    meta: `<b class="busca-mes">${esc(nomeMes(r.ano_mes))}</b> · ${meta(r)}`,
+    extra: `<button class="btn btn-sm ir-mes" data-am="${r.ano_mes}">Ir para ${esc(nomeMes(r.ano_mes))} ›</button>`,
+  })).join('') + (rows.length > LIM ? `<p class="lanc-vazio">Mostrando ${LIM} de ${rows.length}. Refine a busca.</p>` : '');
+}
+
+function ligarIrMes(container) {
+  container.querySelectorAll('.ir-mes').forEach(b => b.addEventListener('click', async () => {
+    setMesLanc(b.dataset.am);
+    _busca.todos = false;
+    await render();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }));
+}
+
+function mostrarResultado(qtd, total, emTodos) {
+  const el = document.getElementById('buscaRes');
+  if (!el) return;
+  el.innerHTML = _busca.texto.trim()
+    ? (qtd ? `<b>${qtd}</b> encontrado(s)${emTodos ? ' em todos os meses' : ''} · ${fmt(total)}` : `<span class="neg">Nada encontrado${emTodos ? ' em nenhum mês' : ' neste mês'}</span>`)
+    : (emTodos ? 'Digite uma descrição ou um valor para buscar em todos os meses' : '');
+}
+
 // ═══ GASTOS (conta) ═══════════════════════════════════════════════════════════
 function renderGastos(el, am, editavel) {
   const rows = _dados.gastos;
@@ -129,6 +219,8 @@ function renderGastos(el, am, editavel) {
   const pago = rows.filter(r => r.pago === 'SIM').reduce((a, r) => a + num(r.valor), 0);
   const fixos = rows.filter(r => r.tipo_gasto === 'Fixo');
   const pont = rows.filter(r => r.tipo_gasto !== 'Fixo');
+  const TXT = ['descricao', 'categoria', 'responsavel', 'fonte_conta', 'forma_pgto', 'observacao'], VAL = ['valor'];
+  const metaG = r => [r.categoria, r.responsavel, r.forma_pgto, r.pago === 'SIM' && r.data_pgto ? `pago ${dataBR(r.data_pgto)}` : null].filter(Boolean).map(esc).join(' · ');
 
   el.innerHTML = `
     <div class="lanc-resumo">
@@ -139,17 +231,31 @@ function renderGastos(el, am, editavel) {
       <button class="btn btn-pri" id="btnNovoG">＋ Novo gasto</button>
       <button class="btn" id="btnCopiarFixos">⧉ Copiar fixos de ${nomeMes(somaMes(am, -1))}</button>
     </div>` : ''}
-    ${[['Fixos', fixos], ['Pontuais', pont]].map(([t, lista]) => `
+    ${buscaBarHTML('Buscar por descrição ou valor (ex.: Light, 552,99)')}
+    <div id="lancListaWrap"></div>`;
+
+  const wrap = document.getElementById('lancListaWrap');
+  const desenhar = async () => {
+    if (_busca.todos) {
+      const todos = _busca.texto.trim() ? (await linhasTodosMeses('gastos')).filter(r => casaBusca(r, _busca.texto, TXT, VAL)) : [];
+      wrap.innerHTML = `<div class="lanc-lista">${listaTodosMesesHTML(todos, { titulo: r => r.descricao || r.categoria, valor: r => r.valor, status: 'pago', statusCampo: 'pago', meta: metaG })}</div>`;
+      ligarIrMes(wrap);
+      return mostrarResultado(todos.length, todos.reduce((a, r) => a + num(r.valor), 0), true);
+    }
+    const f = rows.filter(r => casaBusca(r, _busca.texto, TXT, VAL));
+    wrap.innerHTML = [['Fixos', f.filter(r => r.tipo_gasto === 'Fixo')], ['Pontuais', f.filter(r => r.tipo_gasto !== 'Fixo')]].map(([t, lista]) => `
       <div class="lanc-grupo"><div class="lanc-grupo-tit">${t} <span>${lista.length} · ${fmt(lista.reduce((a,r)=>a+num(r.valor),0))}</span></div>
       <div class="lanc-lista">${lista.map(r => itemHTML({
-        id: r.id, titulo: r.descricao || r.categoria, valor: r.valor, status: r.pago, statusCampo: 'pago', editavel,
-        meta: [r.categoria, r.responsavel, r.forma_pgto, r.pago === 'SIM' && r.data_pgto ? `pago ${dataBR(r.data_pgto)}` : null].filter(Boolean).map(esc).join(' · '),
-      })).join('') || '<p class="lanc-vazio">Nenhum lançamento</p>'}</div></div>`).join('')}`;
-
-  ligarItens(el, 'gastos', rows, {
-    onEditar: r => formGasto(am, r),
-    onExcluir: r => excluirSimples('gastos', r, r.descricao || r.categoria),
-  });
+        id: r.id, titulo: r.descricao || r.categoria, valor: r.valor, status: r.pago, statusCampo: 'pago', editavel, meta: metaG(r),
+      })).join('') || '<p class="lanc-vazio">Nenhum lançamento</p>'}</div></div>`).join('');
+    ligarItens(wrap, 'gastos', f, {
+      onEditar: r => formGasto(am, r),
+      onExcluir: r => excluirSimples('gastos', r, r.descricao || r.categoria),
+    });
+    mostrarResultado(f.length, f.reduce((a, r) => a + num(r.valor), 0), false);
+  };
+  ligarBusca(desenhar);
+  desenhar();
   document.getElementById('btnNovoG')?.addEventListener('click', () => formGasto(am));
   document.getElementById('btnCopiarFixos')?.addEventListener('click', () => copiarFixos(am));
 }
@@ -210,12 +316,16 @@ async function copiarFixos(am) {
 // ═══ CARTÕES ══════════════════════════════════════════════════════════════════
 function renderCartoes(el, am, editavel) {
   const todos = _dados.cartoes;
-  const rows = _filtroCartao ? todos.filter(r => r.cartao === _filtroCartao) : todos;
-  const tot = rows.reduce((a, r) => a + num(r.valor_parcela), 0);
+  const rowsCartao = _filtroCartao ? todos.filter(r => r.cartao === _filtroCartao) : todos;
+  const tot = rowsCartao.reduce((a, r) => a + num(r.valor_parcela), 0);
   const porCartao = {};
   todos.forEach(r => { const k = r.cartao || '—'; porCartao[k] = (porCartao[k] || 0) + num(r.valor_parcela); });
   const nome = c => (c || '').replace(' (David)', '').replace(' (Vanessa)', '');
-  const pendFat = rows.filter(r => r.pago !== 'SIM').length;
+  const pendFat = rowsCartao.filter(r => r.pago !== 'SIM').length;
+  const TXT = ['descricao', 'categoria', 'responsavel', 'cartao', 'observacao'], VAL = ['valor_parcela', 'valor_total'];
+  const parc = r => num(r.total_parcelas) > 1 ? `${r.parcela_atual}/${r.total_parcelas}` : 'à vista';
+  const metaC = r => [r.categoria, nome(r.cartao), r.responsavel, parc(r), r.data_compra ? dataBR(r.data_compra) : null,
+    num(r.total_parcelas) > 1 && r.valor_total ? `total ${fmt(r.valor_total)}` : null].filter(Boolean).map(esc).join(' · ');
 
   el.innerHTML = `
     <div class="lanc-resumo">
@@ -228,18 +338,32 @@ function renderCartoes(el, am, editavel) {
       <button class="btn" id="btnTrazer">⇢ Trazer parcelas de ${nomeMes(somaMes(am, -1))}</button>
       ${_filtroCartao && pendFat ? `<button class="btn" id="btnPagarFatura">✓ Marcar fatura ${esc(nome(_filtroCartao))} como paga</button>` : ''}
     </div>` : ''}
-    <div class="lanc-lista">${rows.map(r => {
-      const parc = num(r.total_parcelas) > 1 ? `${r.parcela_atual}/${r.total_parcelas}` : 'à vista';
-      return itemHTML({
-        id: r.id, titulo: r.descricao || r.categoria, valor: r.valor_parcela, status: r.pago, statusCampo: 'pago', editavel,
-        meta: [r.categoria, nome(r.cartao), r.responsavel, parc, r.data_compra ? dataBR(r.data_compra) : null].filter(Boolean).map(esc).join(' · '),
-      });
-    }).join('') || '<p class="lanc-vazio">Nenhuma compra nesta fatura</p>'}</div>`;
+    ${buscaBarHTML('Buscar compra por descrição ou valor (ex.: Amazon, 89,64)')}
+    <div id="lancListaWrap"></div>`;
+
+  const wrap = document.getElementById('lancListaWrap');
+  const desenhar = async () => {
+    if (_busca.todos) {
+      let lista = _busca.texto.trim() ? (await linhasTodosMeses('cartoes')).filter(r => casaBusca(r, _busca.texto, TXT, VAL)) : [];
+      if (_filtroCartao) lista = lista.filter(r => r.cartao === _filtroCartao);
+      wrap.innerHTML = `<div class="lanc-lista">${listaTodosMesesHTML(lista, { titulo: r => r.descricao || r.categoria,
+        valor: r => r.valor_parcela, status: 'pago', statusCampo: 'pago', meta: metaC })}</div>`;
+      ligarIrMes(wrap);
+      return mostrarResultado(lista.length, lista.reduce((a, r) => a + num(r.valor_parcela), 0), true);
+    }
+    const f = rowsCartao.filter(r => casaBusca(r, _busca.texto, TXT, VAL));
+    wrap.innerHTML = `<div class="lanc-lista">${f.map(r => itemHTML({
+      id: r.id, titulo: r.descricao || r.categoria, valor: r.valor_parcela, status: r.pago, statusCampo: 'pago', editavel, meta: metaC(r),
+    })).join('') || `<p class="lanc-vazio">${_busca.texto.trim() ? 'Nenhuma compra encontrada nesta fatura — marque "Todos os meses" para procurar nas outras.' : 'Nenhuma compra nesta fatura'}</p>`}</div>`;
+    ligarItens(wrap, 'cartoes', f, { onEditar: r => formCompraEditar(am, r), onExcluir: r => excluirCompra(r) });
+    mostrarResultado(f.length, f.reduce((a, r) => a + num(r.valor_parcela), 0), false);
+  };
+  ligarBusca(desenhar);
+  desenhar();
 
   el.querySelectorAll('.c-filtro').forEach(c => c.addEventListener('click', () => {
     _filtroCartao = _filtroCartao === c.dataset.cartao ? null : c.dataset.cartao; renderCartoes(el, am, editavel);
   }));
-  ligarItens(el, 'cartoes', rows, { onEditar: r => formCompraEditar(am, r), onExcluir: r => excluirCompra(r) });
   document.getElementById('btnNovaCompra')?.addEventListener('click', () => formCompraNova(am));
   document.getElementById('btnTrazer')?.addEventListener('click', () => trazerParcelas(am));
   document.getElementById('btnPagarFatura')?.addEventListener('click', async () => {
@@ -409,21 +533,39 @@ function renderSalarios(el, am, editavel) {
   const bruto = rows.reduce((a, r) => a + num(r.valor_bruto), 0);
   const liq = rows.reduce((a, r) => a + num(r.valor_liquido ?? r.valor_bruto), 0);
   const rec = rows.filter(r => r.recebido === 'SIM').reduce((a, r) => a + num(r.valor_liquido ?? r.valor_bruto), 0);
+  const TXT = ['descricao', 'tipo_provento', 'responsavel', 'conta_destino', 'observacao'], VAL = ['valor_bruto', 'valor_liquido'];
+  const metaS = r => [r.tipo_provento, r.responsavel, num(r.descontos) ? `bruto ${fmt(r.valor_bruto)} − ${fmt(r.descontos)}` : null, r.conta_destino]
+    .filter(Boolean).map(esc).join(' · ');
   el.innerHTML = `
     <div class="lanc-resumo">${chip('Bruto', bruto)}${chip('Líquido', liq)}${chip('Recebido', rec, 'c-ok')}${chip('A receber', liq - rec, 'c-pend')}</div>
     ${editavel ? `<div class="lanc-acoes">
       <button class="btn btn-pri" id="btnNovoS">＋ Novo provento</button>
       <button class="btn" id="btnCopiarS">⧉ Copiar de ${nomeMes(somaMes(am, -1))}</button>
     </div>` : ''}
-    <div class="lanc-lista">${rows.map(r => itemHTML({
-      id: r.id, titulo: r.descricao || r.tipo_provento, valor: r.valor_liquido ?? r.valor_bruto, status: r.recebido, statusCampo: 'recebido', editavel,
-      meta: [r.tipo_provento, r.responsavel, num(r.descontos) ? `bruto ${fmt(r.valor_bruto)} − ${fmt(r.descontos)}` : null, r.conta_destino]
-        .filter(Boolean).map(esc).join(' · '),
-    })).join('') || '<p class="lanc-vazio">Nenhum provento neste mês</p>'}</div>`;
-  ligarItens(el, 'salarios', rows, {
-    onEditar: r => formSalario(am, r),
-    onExcluir: r => excluirSimples('salarios', r, r.descricao || r.tipo_provento),
-  });
+    ${buscaBarHTML('Buscar por descrição ou valor')}
+    <div id="lancListaWrap"></div>`;
+
+  const wrap = document.getElementById('lancListaWrap');
+  const desenhar = async () => {
+    if (_busca.todos) {
+      const lista = _busca.texto.trim() ? (await linhasTodosMeses('salarios')).filter(r => casaBusca(r, _busca.texto, TXT, VAL)) : [];
+      wrap.innerHTML = `<div class="lanc-lista">${listaTodosMesesHTML(lista, { titulo: r => r.descricao || r.tipo_provento,
+        valor: r => r.valor_liquido ?? r.valor_bruto, status: 'recebido', statusCampo: 'recebido', meta: metaS })}</div>`;
+      ligarIrMes(wrap);
+      return mostrarResultado(lista.length, lista.reduce((a, r) => a + num(r.valor_liquido ?? r.valor_bruto), 0), true);
+    }
+    const f = rows.filter(r => casaBusca(r, _busca.texto, TXT, VAL));
+    wrap.innerHTML = `<div class="lanc-lista">${f.map(r => itemHTML({
+      id: r.id, titulo: r.descricao || r.tipo_provento, valor: r.valor_liquido ?? r.valor_bruto, status: r.recebido, statusCampo: 'recebido', editavel, meta: metaS(r),
+    })).join('') || '<p class="lanc-vazio">Nenhum provento encontrado</p>'}</div>`;
+    ligarItens(wrap, 'salarios', f, {
+      onEditar: r => formSalario(am, r),
+      onExcluir: r => excluirSimples('salarios', r, r.descricao || r.tipo_provento),
+    });
+    mostrarResultado(f.length, f.reduce((a, r) => a + num(r.valor_liquido ?? r.valor_bruto), 0), false);
+  };
+  ligarBusca(desenhar);
+  desenhar();
   document.getElementById('btnNovoS')?.addEventListener('click', () => formSalario(am));
   document.getElementById('btnCopiarS')?.addEventListener('click', () => copiarSalarios(am));
 }
