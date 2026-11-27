@@ -335,7 +335,7 @@ function renderCartoes(el, am, editavel) {
     </div>
     ${editavel ? `<div class="lanc-acoes">
       <button class="btn btn-pri" id="btnNovaCompra">＋ Nova compra</button>
-      <button class="btn" id="btnTrazer">⇢ Trazer parcelas de ${nomeMes(somaMes(am, -1))}</button>
+      <button class="btn" id="btnTrazer" title="Cria as parcelas futuras das compras parceladas que vieram da planilha">⇢ Projetar parcelas de ${nomeMes(somaMes(am, -1))}</button>
       ${_filtroCartao && pendFat ? `<button class="btn" id="btnPagarFatura">✓ Marcar fatura ${esc(nome(_filtroCartao))} como paga</button>` : ''}
     </div>` : ''}
     ${buscaBarHTML('Buscar compra por descrição ou valor (ex.: Amazon, 89,64)')}
@@ -493,38 +493,57 @@ async function excluirCompra(r) {
   }
 }
 
-// Gera neste mês a próxima parcela das compras do mês anterior que ainda têm parcelas
+// Projeta TODAS as parcelas restantes das compras do mês anterior que ainda não
+// têm as parcelas futuras (as que vieram da planilha). Compras lançadas pelo
+// painel já nascem com todas as parcelas, então são ignoradas automaticamente.
 async function trazerParcelas(am) {
   const ant = somaMes(am, -1);
-  const origem = (await selectTodos(() => sb.from('cartoes').select('*').eq('ano_mes', ant).gt('restam', 0).order('id')));
-  const chave = r => `${(r.descricao||'').trim().toLowerCase()}|${r.cartao}|${r.total_parcelas}|${r.parcela_atual}`;
-  const atuais = _dados.cartoes;
-  const jaCompra = new Set(atuais.filter(r => r.compra_id).map(r => r.compra_id));
-  const jaChave = new Set(atuais.map(chave));
-  const faltam = origem.filter(r => {
-    if (r.compra_id && jaCompra.has(r.compra_id)) return false;
-    return !jaChave.has(chave({ ...r, parcela_atual: num(r.parcela_atual) + 1 }));
-  });
+  const origem = await selectTodos(() => sb.from('cartoes').select('*').eq('ano_mes', ant).gt('restam', 0).order('id'));
   if (!origem.length) return aviso(`${nomeMes(ant)} não tem compras com parcelas restantes`);
-  if (!faltam.length) return aviso('Todas as parcelas do mês anterior já estão nesta fatura');
-  const total = faltam.reduce((a, r) => a + num(r.valor_parcela), 0);
-  if (!await confirmar(`Trazer <b>${faltam.length}</b> parcela(s) de compras de ${nomeMes(ant)} para a fatura de ${nomeMes(am)} (${fmt(total)})?`, { rotulo: 'Trazer parcelas' })) return;
+  const maxR = Math.max(...origem.map(r => num(r.restam)));
+  const futuras = await selectTodos(() => sb.from('cartoes').select('id, ano_mes, compra_id, descricao, cartao, total_parcelas, parcela_atual')
+    .gt('ano_mes', ant).lte('ano_mes', somaMes(ant, maxR)).order('id'));
+  const chave = (r, am2, p) => `${am2}|${(r.descricao||'').trim().toLowerCase()}|${r.cartao}|${r.total_parcelas}|${p}`;
+  const jaId = new Set(futuras.filter(r => r.compra_id).map(r => `${r.compra_id}|${r.parcela_atual}`));
+  const jaChave = new Set(futuras.map(r => chave(r, r.ano_mes, r.parcela_atual)));
 
-  const semId = faltam.filter(r => !r.compra_id);
-  for (const r of semId) {     // liga a linha antiga à nova pela mesma compra_id
+  const plano = [];   // { r, novas:[{am, p}] }
+  origem.forEach(r => {
+    const novas = [];
+    for (let k = 1; k <= num(r.restam); k++) {
+      const am2 = somaMes(ant, k), p = num(r.parcela_atual) + k;
+      if (r.compra_id && jaId.has(`${r.compra_id}|${p}`)) continue;
+      if (jaChave.has(chave(r, am2, p))) continue;
+      novas.push({ am: am2, p });
+    }
+    if (novas.length) plano.push({ r, novas });
+  });
+  if (!plano.length) return aviso('Todas as parcelas já estão projetadas nos próximos meses');
+
+  const nParc = plano.reduce((a, x) => a + x.novas.length, 0);
+  const total = plano.reduce((a, x) => a + num(x.r.valor_parcela) * x.novas.length, 0);
+  const ultimo = plano.flatMap(x => x.novas.map(n => n.am)).sort().at(-1);
+  const lista = plano.slice(0, 10).map(x => `• ${esc(x.r.descricao || x.r.categoria)} — ${fmt(x.r.valor_parcela)} × ${x.novas.length}`).join('<br>')
+    + (plano.length > 10 ? `<br>• … e mais ${plano.length - 10}` : '');
+  if (!await confirmar(`Projetar as parcelas restantes de <b>${plano.length}</b> compra(s) de ${nomeMes(ant)}:
+      <b>${nParc}</b> parcela(s) de ${nomeMes(somaMes(ant, 1))} até ${nomeMes(ultimo)} (${fmt(total)}).<br><small>${lista}</small>
+      <br><small>Depois disso elas aparecem sozinhas em cada fatura — não precisa repetir.</small>`, { rotulo: 'Projetar parcelas' })) return;
+
+  for (const { r } of plano) {     // liga a linha de origem às parcelas novas pela mesma compra_id
+    if (r.compra_id) continue;
     r.compra_id = uuid();
     const { error } = await sb.from('cartoes').update({ compra_id: r.compra_id }).eq('id', r.id);
     if (error) return aviso(error.message, 'erro');
   }
-  const novas = faltam.map(r => ({
-    ...base(am), compra_id: r.compra_id, data_compra: r.data_compra, categoria: r.categoria, descricao: r.descricao,
-    cartao: r.cartao, responsavel: r.responsavel, valor_parcela: r.valor_parcela, parcela_atual: num(r.parcela_atual) + 1,
-    total_parcelas: r.total_parcelas, restam: Math.max(0, num(r.restam) - 1), valor_total: r.valor_total,
+  const novas = plano.flatMap(({ r, novas }) => novas.map(n => ({
+    ...base(n.am), compra_id: r.compra_id, data_compra: r.data_compra, categoria: r.categoria, descricao: r.descricao,
+    cartao: r.cartao, responsavel: r.responsavel, valor_parcela: r.valor_parcela, parcela_atual: n.p,
+    total_parcelas: r.total_parcelas, restam: Math.max(0, num(r.total_parcelas) - n.p), valor_total: r.valor_total,
     pago: 'NÃO', observacao: r.observacao,
-  }));
+  })));
   const { error } = await sb.from('cartoes').insert(novas);
   if (error) return aviso(error.message, 'erro');
-  aviso(`${novas.length} parcela(s) trazida(s)`); await render();
+  aviso(`${novas.length} parcela(s) projetada(s) até ${nomeMes(ultimo)}`); await render();
 }
 
 // ═══ SALÁRIOS ═════════════════════════════════════════════════════════════════

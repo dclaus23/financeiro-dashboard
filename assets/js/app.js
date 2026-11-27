@@ -82,8 +82,15 @@ async function carregarDisponiveis() {
   if (!_disponiveis.length) { buildPeriodBar(); return; }
   const anos = _anos();
   if (!_ano || !anos.includes(_ano)) {
-    _ano = anos[anos.length - 1];
-    _mes = _mesesDoAno(_ano).at(-1);           // padrão: mês mais recente
+    // Padrão: o mês atual do calendário. Como já existem meses futuros no banco
+    // (parcelas de cartão projetadas), "o último mês carregado" não serve mais.
+    // Se o mês atual não tiver dados, usa o mês carregado mais próximo antes dele.
+    const d = new Date();
+    const atual = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    const alvo = _disponiveis.includes(atual) ? atual
+      : (_disponiveis.filter(m => m <= atual).at(-1) || _disponiveis[0]);
+    _ano = alvo.slice(0, 4);
+    _mes = alvo;
   } else if (_mes !== 'ano' && !_disponiveis.includes(_mes)) {
     _mes = _escolherMes(_ano, _mes);
   }
