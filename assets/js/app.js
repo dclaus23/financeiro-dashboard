@@ -5,9 +5,10 @@ import { render as renderP2 } from './p2-cartoes.js';
 import { render as renderP3 } from './p3-carteira.js';
 import { render as renderP4 } from './p4-lancamentos.js';
 import { render as renderP5 } from './p5-dizimo.js';
+import { render as renderP6 } from './p6-estudo.js';
 
 // Páginas de lançamento têm seletor de mês próprio (qualquer mês, inclusive futuros)
-const PAGINAS_LANC = ['p4', 'p5'];
+const PAGINAS_LANC = ['p4', 'p5', 'p6'];
 
 let _disponiveis = [];    // 'AAAA-MM' com dados para a página atual
 let _ano  = null;         // 'AAAA'
@@ -161,7 +162,7 @@ async function renderPage() {
   setDot('spin', 'Carregando...');
   document.body.classList.toggle('pag-lanc', PAGINAS_LANC.includes(_page));
   if (PAGINAS_LANC.includes(_page)) {
-    try { await (_page === 'p4' ? renderP4() : renderP5()); setDot('ok', 'Atualizado'); }
+    try { await (_page === 'p4' ? renderP4() : _page === 'p5' ? renderP5() : renderP6()); setDot('ok', 'Atualizado'); }
     catch (err) { setDot('err', 'Erro ao carregar'); console.error(err); }
     return;
   }
