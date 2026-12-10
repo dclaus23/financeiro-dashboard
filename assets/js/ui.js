@@ -223,7 +223,7 @@ export function lerForm(form) {
 
 // ─── Backup em Excel (mesmo formato da planilha) ──────────────────────────────
 let _xlsxPromise = null;
-function carregarXLSX() {
+export function carregarXLSX() {
   if (window.XLSX) return Promise.resolve(window.XLSX);
   if (!_xlsxPromise) _xlsxPromise = new Promise((res, rej) => {
     const s = document.createElement('script');

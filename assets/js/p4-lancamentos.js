@@ -3,7 +3,7 @@ import { fmt, num } from './utils.js';
 import {
   CORTE_PAINEL, nomeMes, somaMes, getMesLanc, setMesLanc, podeEditarMes, seletorMesHTML, ligarSeletorMes,
   esc, parseValor, valorInput, aviso, abrirModal, confirmar, ehAdmin,
-  carregarListas, opcoes, TIPOS_LISTA, selectLista, ligarSelectsLista, lerForm, baixarBackup, novaOpcao,
+  carregarListas, opcoes, TIPOS_LISTA, selectLista, ligarSelectsLista, lerForm, baixarBackup, novaOpcao, carregarXLSX,
 } from './ui.js';
 
 // ─── Página 4 · Lançamentos ───────────────────────────────────────────────────
@@ -17,12 +17,68 @@ let _filtroCartao = null;
 let _tipoLista = 'categoria';
 let _busca = { texto: '', todos: false };   // busca por descrição ou valor
 let _cacheTodos = {};                        // tabela → linhas de todos os meses (carregado sob demanda)
+let _cfgCart = {};                           // cartão → { dia_virada, dia_vencimento } (tabela cartoes_config)
+let _cfgOk = true;                           // false = tabela ainda não criada (script SQL não rodado)
+let _conf = null;                            // conferência de fatura em andamento { cartao, am, arquivo, linhas }
 
 const hoje = () => new Date().toISOString().slice(0, 10);
 const dataBR = d => d ? d.split('-').reverse().join('/') : '';
 const base = am => ({ ano_mes: am, ano: +am.slice(0, 4), mes: +am.slice(5, 7), origem: 'painel' });
 const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
   : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); }));
+
+const SCRIPT_SQL = 'supabase/2026-12-10_conferencia_fatura.sql';
+
+// ─── Virada / vencimento de cada cartão ───────────────────────────────────────
+// dia_virada: compras A PARTIR deste dia vão para a fatura seguinte (Nubank = 10:
+// a fatura vai de 10/11 a 09/12). dia_vencimento: se for menor ou igual à virada,
+// a fatura vence no mês seguinte ao fechamento (ex.: fecha 25, vence 03).
+async function carregarCfgCartoes() {
+  const { data, error } = await sb.from('cartoes_config').select('*');
+  _cfgOk = !error;
+  _cfgCart = {};
+  (data || []).forEach(r => { _cfgCart[r.cartao] = r; });
+}
+function faturaSugerida(cartao, data) {
+  const c = _cfgCart[cartao];
+  if (!c?.dia_virada || !/^\d{4}-\d{2}-\d{2}$/.test(data || '')) return null;
+  let am = data.slice(0, 7);
+  if (+data.slice(8, 10) >= c.dia_virada) am = somaMes(am, 1);
+  if (c.dia_vencimento && c.dia_vencimento <= c.dia_virada) am = somaMes(am, 1);
+  return am;
+}
+const difMeses = (a, b) => (+b.slice(0, 4) * 12 + +b.slice(5, 7)) - (+a.slice(0, 4) * 12 + +a.slice(5, 7));
+const nomeCartao = c => (c || '').replace(' (David)', '').replace(' (Vanessa)', '');
+function selMesFatura(nome, atual, de = -2, ate = 6, extra = '') {
+  const ops = [];
+  for (let k = de; k <= ate; k++) { const m = somaMes(atual, k); if (m >= CORTE_PAINEL) ops.push(m); }
+  return `<select name="${nome}" ${extra}>${ops.map(m => `<option value="${m}" ${m === atual ? 'selected' : ''}>${nomeMes(m)}</option>`).join('')}</select>`;
+}
+function dicaVirada(cartao, data, faturaEscolhida) {
+  const c = _cfgCart[cartao];
+  if (!cartao) return '';
+  if (!c?.dia_virada) return `<span class="dica-cinza">${esc(nomeCartao(cartao))} sem dia de virada cadastrado — use ⚙ Dias dos cartões para o painel sugerir a fatura.</span>`;
+  const sug = faturaSugerida(cartao, data);
+  if (!sug) return '';
+  const txt = `Virada do ${esc(nomeCartao(cartao))}: dia ${c.dia_virada}. Compra de ${dataBR(data)} → fatura de <b>${nomeMes(sug)}</b>.`;
+  return sug === faturaEscolhida ? `✓ ${txt}` : `<span class="dica-alerta">⚠ ${txt} Você escolheu ${nomeMes(faturaEscolhida)}.</span>`;
+}
+
+// Move uma parcela (ou ela e as próximas da mesma compra) para outra fatura
+async function moverCompra(r, novoAm, proximas) {
+  const delta = difMeses(r.ano_mes, novoAm);
+  if (!delta) return 0;
+  let rows = [r];
+  if (proximas && r.compra_id)
+    rows = await selectTodos(() => sb.from('cartoes').select('id, ano_mes').eq('compra_id', r.compra_id).gte('ano_mes', r.ano_mes).order('id'));
+  for (const x of rows) {
+    const am2 = somaMes(x.ano_mes, delta);
+    if (am2 < CORTE_PAINEL) throw new Error(`Não dá para mover para antes de ${nomeMes(CORTE_PAINEL)}`);
+    const { error } = await sb.from('cartoes').update({ ano_mes: am2, ano: +am2.slice(0, 4), mes: +am2.slice(5, 7) }).eq('id', x.id);
+    if (error) throw error;
+  }
+  return rows.length;
+}
 
 export async function render() {
   const el = document.getElementById('p4');
@@ -35,6 +91,7 @@ export async function render() {
     selectTodos(() => sb.from('salarios').select('*').eq('ano_mes', am).order('responsavel').order('descricao').order('id')),
   ]);
   _dados = { gastos: g, cartoes: c, salarios: s };
+  await carregarCfgCartoes();
   _cacheTodos = {};
   if (_filtroCartao && !c.some(r => r.cartao === _filtroCartao)) _filtroCartao = null;
 
@@ -325,17 +382,21 @@ function renderCartoes(el, am, editavel) {
   const TXT = ['descricao', 'categoria', 'responsavel', 'cartao', 'observacao'], VAL = ['valor_parcela', 'valor_total'];
   const parc = r => num(r.total_parcelas) > 1 ? `${r.parcela_atual}/${r.total_parcelas}` : 'à vista';
   const metaC = r => [r.categoria, nome(r.cartao), r.responsavel, parc(r), r.data_compra ? dataBR(r.data_compra) : null,
-    num(r.total_parcelas) > 1 && r.valor_total ? `total ${fmt(r.valor_total)}` : null].filter(Boolean).map(esc).join(' · ');
+    num(r.total_parcelas) > 1 && r.valor_total ? `total ${fmt(r.valor_total)}` : null].filter(Boolean).map(esc).join(' · ')
+    + (r.conferido ? ' · <span class="tag-conf" title="Conferido com a fatura do banco">✓ conferido</span>' : '');
 
   el.innerHTML = `
     <div class="lanc-resumo">
       ${chip(_filtroCartao ? 'Fatura ' + esc(nome(_filtroCartao)) : 'Total das faturas', tot)}
+      ${rowsCartao.some(r => r.conferido) ? `<div class="lanc-chip c-ok"><span>Conferidos</span><b>${rowsCartao.filter(r => r.conferido).length} de ${rowsCartao.length}</b></div>` : ''}
       ${Object.entries(porCartao).sort((a,b)=>b[1]-a[1]).map(([k, v]) =>
         chip(esc(nome(k)), v, `c-filtro ${_filtroCartao === k ? 'ativo' : ''}`, `data-cartao="${esc(k)}" role="button" tabindex="0"`)).join('')}
     </div>
     ${editavel ? `<div class="lanc-acoes">
       <button class="btn btn-pri" id="btnNovaCompra">＋ Nova compra</button>
       <button class="btn" id="btnTrazer" title="Cria as parcelas futuras das compras parceladas que vieram da planilha">⇢ Projetar parcelas de ${nomeMes(somaMes(am, -1))}</button>
+      <button class="btn" id="btnConferir" title="Compara a fatura do banco (Excel/CSV) com o que foi lançado aqui">🔎 Conferir fatura</button>
+      <button class="btn" id="btnCfgCart" title="Dia da virada e do vencimento de cada cartão">⚙ Dias dos cartões</button>
       ${_filtroCartao && pendFat ? `<button class="btn" id="btnPagarFatura">✓ Marcar fatura ${esc(nome(_filtroCartao))} como paga</button>` : ''}
     </div>` : ''}
     ${buscaBarHTML('Buscar compra por descrição ou valor (ex.: Amazon, 89,64)')}
@@ -366,6 +427,8 @@ function renderCartoes(el, am, editavel) {
   }));
   document.getElementById('btnNovaCompra')?.addEventListener('click', () => formCompraNova(am));
   document.getElementById('btnTrazer')?.addEventListener('click', () => trazerParcelas(am));
+  document.getElementById('btnConferir')?.addEventListener('click', () => abrirConferir(am));
+  document.getElementById('btnCfgCart')?.addEventListener('click', () => formCfgCartoes());
   document.getElementById('btnPagarFatura')?.addEventListener('click', async () => {
     if (!await confirmar(`Marcar as ${pendFat} parcela(s) pendentes da fatura <b>${esc(nome(_filtroCartao))}</b> de ${nomeMes(am)} como pagas?`, { rotulo: 'Marcar como paga' })) return;
     const { error } = await sb.from('cartoes').update({ pago: 'SIM' }).eq('ano_mes', am).eq('cartao', _filtroCartao).neq('pago', 'SIM');
@@ -374,52 +437,70 @@ function renderCartoes(el, am, editavel) {
   });
 }
 
-function formCompraNova(am) {
+// pre: valores iniciais (vindo da conferência de fatura) · aoSalvar: callback no lugar de render()
+function formCompraNova(am, pre = {}, aoSalvar = null) {
+  const cartao0 = pre.cartao || _filtroCartao || '';
+  const data0 = pre.data_compra || hoje();
+  const fat0 = pre.fatura || faturaSugerida(cartao0, data0) || am;
   const m = abrirModal({
-    titulo: `Nova compra no cartão · fatura de ${nomeMes(am)}`,
+    titulo: 'Nova compra no cartão',
     corpo: `<form class="fgrid" onsubmit="return false">
-      ${campo('Descrição *', inpTxt('descricao', '', 'Ex.: Amazon, Prezunic, Uber…'))}
+      ${campo('Descrição *', inpTxt('descricao', pre.descricao || '', 'Ex.: Amazon, Prezunic, Uber…'))}
       ${campo('Categoria *', selectLista('categoria', 'categoria', '', { obrig: true }))}
-      ${campo('Cartão *', selectLista('cartao', 'cartao', _filtroCartao || '', { obrig: true }))}
+      ${campo('Cartão *', selectLista('cartao', 'cartao', cartao0, { obrig: true }))}
       ${campo('Responsável *', selectLista('responsavel', 'responsavel', 'David', { obrig: true }))}
-      ${campo('Data da compra', inpData('data_compra', hoje()))}
+      ${campo('Data da compra', inpData('data_compra', data0))}
+      ${campo('Fatura (paga em)', selMesFatura('fatura', fat0, -2, 6, 'id="fFatura"'))}
+      <div class="fspan fdica" id="fDica"></div>
       ${campo('Informar valor', `<select name="modo"><option value="parcela">Da parcela</option><option value="total">Total da compra</option></select>`)}
-      ${campo('Valor (R$) *', inpValor('valor', '', 'id="fValor"'))}
-      ${campo('Nº de parcelas', `<input type="number" name="total_parcelas" min="1" max="48" value="1">`)}
-      ${campo('Parcela nesta fatura', `<input type="number" name="parcela_atual" min="1" max="48" value="1">`)}
+      ${campo('Valor (R$) *', inpValor('valor', pre.valor ?? '', 'id="fValor"'))}
+      ${campo('Nº de parcelas', `<input type="number" name="total_parcelas" min="1" max="48" value="${pre.total_parcelas || 1}">`)}
+      ${campo('Parcela nesta fatura', `<input type="number" name="parcela_atual" min="1" max="48" value="${pre.parcela_atual || 1}">`)}
       ${campo('Pago?', selSimNao('pago', 'NÃO'))}
-      ${campo('Observação', inpTxt('observacao', '', 'Para estorno, use valor negativo'), 'fspan')}
+      ${campo('Observação', inpTxt('observacao', pre.observacao || '', 'Para estorno, use valor negativo'), 'fspan')}
       <div class="fspan fprev" id="fPrev"></div>
     </form>`,
-    botoes: [{ rotulo: 'Cancelar' }, { rotulo: 'Adicionar', classe: 'btn-pri', acao: async fechar => {
+    botoes: [{ rotulo: 'Cancelar', acao: aoSalvar ? async f => { f(); await aoSalvar(); } : null },
+      { rotulo: 'Adicionar', classe: 'btn-pri', acao: async fechar => {
       const o = lerForm(m.querySelector('form'));
-      const plano = planoParcelas(am, o);
+      const plano = planoParcelas(o.fatura, o);
       exigir(o, [['descricao','Descrição'], ['categoria','Categoria'], ['cartao','Cartão'], ['responsavel','Responsável']]);
       if (!plano) throw new Error('Preencha o valor e as parcelas');
       const compra_id = uuid();
       const linhas = plano.parcelas.map(p => ({
         ...base(p.am), compra_id, data_compra: o.data_compra || null, categoria: o.categoria, descricao: o.descricao.trim(),
         cartao: o.cartao, responsavel: o.responsavel, valor_parcela: p.valor, parcela_atual: p.n, total_parcelas: plano.total,
-        restam: plano.total - p.n, valor_total: plano.valorTotal, pago: p.am === am ? o.pago : 'NÃO', observacao: o.observacao || null,
+        restam: plano.total - p.n, valor_total: plano.valorTotal, pago: p.am === o.fatura ? o.pago : 'NÃO', observacao: o.observacao || null,
       }));
       const { error } = await sb.from('cartoes').insert(linhas);
       if (error) throw error;
       fechar();
-      aviso(linhas.length > 1 ? `Compra adicionada: ${linhas.length} parcelas (${nomeMes(linhas[0].ano_mes)} a ${nomeMes(linhas.at(-1).ano_mes)})` : 'Compra adicionada');
-      await render();
+      aviso(linhas.length > 1 ? `Compra adicionada: ${linhas.length} parcelas (${nomeMes(linhas[0].ano_mes)} a ${nomeMes(linhas.at(-1).ano_mes)})`
+        : `Compra adicionada na fatura de ${nomeMes(linhas[0].ano_mes)}`);
+      if (aoSalvar) await aoSalvar(); else await render();
     } }],
   });
   ligarSelectsLista(m);
-  const atualizarPrev = () => {
-    const p = planoParcelas(am, lerForm(m.querySelector('form')));
+  const form = m.querySelector('form'), selFat = m.querySelector('#fFatura');
+  let fatManual = !!pre.fatura;
+  selFat.addEventListener('change', () => { fatManual = true; });
+  const atualizarPrev = e => {
+    let o = lerForm(form);
+    // muda data ou cartão → a fatura acompanha a virada (enquanto o usuário não escolher outra na mão)
+    if (e && ['data_compra', 'cartao'].includes(e.target?.name) && !fatManual) {
+      const sug = faturaSugerida(o.cartao, o.data_compra);
+      if (sug && [...selFat.options].some(op => op.value === sug)) { selFat.value = sug; o = lerForm(form); }
+    }
+    m.querySelector('#fDica').innerHTML = dicaVirada(o.cartao, o.data_compra, o.fatura);
+    const p = planoParcelas(o.fatura, o);
     m.querySelector('#fPrev').innerHTML = !p ? 'Informe o valor para ver as parcelas.'
-      : p.total === 1 ? `À vista: <b>${fmt(p.parcelas[0].valor)}</b> na fatura de ${nomeMes(am)}.`
+      : p.total === 1 ? `À vista: <b>${fmt(p.parcelas[0].valor)}</b> na fatura de ${nomeMes(o.fatura)}.`
       : `Serão criadas <b>${p.parcelas.length}</b> parcela(s) de <b>${fmt(p.parcelas[0].valor)}</b>`
         + ` — ${nomeMes(p.parcelas[0].am)} (${p.parcelas[0].n}/${p.total}) até ${nomeMes(p.parcelas.at(-1).am)} (${p.total}/${p.total})`
         + ` · total da compra ${fmt(p.valorTotal)}.`;
   };
-  m.querySelector('form').addEventListener('input', atualizarPrev);
-  m.querySelector('form').addEventListener('change', atualizarPrev);
+  form.addEventListener('input', atualizarPrev);
+  form.addEventListener('change', atualizarPrev);
   atualizarPrev();
 }
 
@@ -440,8 +521,9 @@ function planoParcelas(am, o) {
   return { total, parcelas, valorTotal: vTotal };
 }
 
-function formCompraEditar(am, r) {
+function formCompraEditar(am, r, aoSalvar = null) {
   const temIrmas = !!r.compra_id;
+  const parcelado = temIrmas && num(r.total_parcelas) > 1;
   const m = abrirModal({
     titulo: 'Editar compra no cartão',
     corpo: `<form class="fgrid" onsubmit="return false">
@@ -450,6 +532,13 @@ function formCompraEditar(am, r) {
       ${campo('Cartão *', selectLista('cartao', 'cartao', r.cartao, { obrig: true }))}
       ${campo('Responsável *', selectLista('responsavel', 'responsavel', r.responsavel, { obrig: true }))}
       ${campo('Data da compra', inpData('data_compra', r.data_compra))}
+      ${campo('Fatura (paga em)', selMesFatura('fatura', r.ano_mes, -3, 6, 'id="fFatura"'))}
+      <div class="fspan fdica" id="fDica"></div>
+      <div class="fspan fmover" id="fMover" hidden>
+        ${parcelado ? `<label class="fcheck"><input type="radio" name="mover" value="proximas" checked> Mover <b>esta e as próximas parcelas</b> (mantém a sequência)</label>
+        <label class="fcheck"><input type="radio" name="mover" value="esta"> Mover <b>só esta parcela</b></label>` : ''}
+        <div id="fMoverTxt"></div>
+      </div>
       ${campo('Valor da parcela (R$) *', inpValor('valor_parcela', r.valor_parcela))}
       ${campo('Parcela', `<input type="text" value="${num(r.total_parcelas) > 1 ? `${r.parcela_atual} de ${r.total_parcelas}` : 'à vista'}" disabled>`)}
       ${campo('Pago?', selSimNao('pago', r.pago))}
@@ -457,8 +546,10 @@ function formCompraEditar(am, r) {
       ${temIrmas ? `<label class="fspan fcheck"><input type="checkbox" name="todas" checked>
         Aplicar descrição, categoria, cartão, responsável e valor também às <b>outras parcelas</b> desta compra</label>` : ''}
     </form>`,
-    botoes: [{ rotulo: 'Cancelar' }, { rotulo: 'Salvar', classe: 'btn-pri', acao: async fechar => {
+    botoes: [{ rotulo: 'Cancelar', acao: aoSalvar ? async f => { f(); await aoSalvar(); } : null },
+      { rotulo: 'Salvar', classe: 'btn-pri', acao: async fechar => {
       const o = lerForm(m.querySelector('form'));
+      o.mover = m.querySelector('input[name="mover"]:checked')?.value || 'esta';
       o.valor_parcela = parseValor(o.valor_parcela);
       exigir(o, [['descricao','Descrição'], ['categoria','Categoria'], ['cartao','Cartão'], ['responsavel','Responsável'], ['valor_parcela','Valor']]);
       const comum = { descricao: o.descricao.trim(), categoria: o.categoria, cartao: o.cartao, responsavel: o.responsavel,
@@ -467,10 +558,31 @@ function formCompraEditar(am, r) {
       let { error } = await sb.from('cartoes').update({ ...comum, pago: o.pago, observacao: o.observacao || null }).eq('id', r.id);
       if (!error && temIrmas && o.todas) ({ error } = await sb.from('cartoes').update(comum).eq('compra_id', r.compra_id).neq('id', r.id));
       if (error) throw error;
-      fechar(); aviso('Compra atualizada'); await render();
+      let msg = 'Compra atualizada';
+      if (o.fatura !== r.ano_mes) {
+        const n = await moverCompra(r, o.fatura, o.mover === 'proximas');
+        msg = n > 1 ? `${n} parcelas movidas (a partir de ${nomeMes(o.fatura)})` : `Movida para a fatura de ${nomeMes(o.fatura)}`;
+      }
+      fechar(); aviso(msg);
+      if (aoSalvar) await aoSalvar(); else await render();
     } }],
   });
   ligarSelectsLista(m);
+  const form = m.querySelector('form');
+  const atualizar = () => {
+    const o = lerForm(form);
+    m.querySelector('#fDica').innerHTML = dicaVirada(o.cartao, o.data_compra, o.fatura);
+    const muda = o.fatura !== r.ano_mes;
+    m.querySelector('#fMover').hidden = !muda;
+    if (muda) {
+      const d = difMeses(r.ano_mes, o.fatura);
+      m.querySelector('#fMoverTxt').innerHTML = `Sai da fatura de ${nomeMes(r.ano_mes)} e vai para <b>${nomeMes(o.fatura)}</b>`
+        + ` (${d > 0 ? '+' : ''}${d} ${Math.abs(d) === 1 ? 'mês' : 'meses'}).`;
+    }
+  };
+  form.addEventListener('input', atualizar);
+  form.addEventListener('change', atualizar);
+  atualizar();
 }
 
 async function excluirCompra(r) {
@@ -544,6 +656,247 @@ async function trazerParcelas(am) {
   const { error } = await sb.from('cartoes').insert(novas);
   if (error) return aviso(error.message, 'erro');
   aviso(`${novas.length} parcela(s) projetada(s) até ${nomeMes(ultimo)}`); await render();
+}
+
+// ═══ DIAS DOS CARTÕES (virada / vencimento) ═══════════════════════════════════
+function formCfgCartoes() {
+  if (!_cfgOk) return aviso(`Falta rodar o script ${SCRIPT_SQL} no Supabase`, 'erro');
+  const nomes = [...new Set([...opcoes('cartao').map(o => o.valor), ..._dados.cartoes.map(r => r.cartao).filter(Boolean), ...Object.keys(_cfgCart)])]
+    .sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  const exemplo = (c, vir, ven) => {
+    if (!vir) return '—';
+    const tmp = _cfgCart[c]; _cfgCart[c] = { dia_virada: vir, dia_vencimento: ven || null };
+    const d1 = `2026-12-${String(Math.max(1, vir - 1)).padStart(2, '0')}`, d2 = `2026-12-${String(vir).padStart(2, '0')}`;
+    const t = `${dataBR(d1).slice(0, 5)} → ${nomeMes(faturaSugerida(c, d1)).split(' ')[0]} · ${dataBR(d2).slice(0, 5)} → ${nomeMes(faturaSugerida(c, d2)).split(' ')[0]}`;
+    if (tmp) _cfgCart[c] = tmp; else delete _cfgCart[c];
+    return t;
+  };
+  const m = abrirModal({
+    titulo: '⚙ Dias dos cartões', largura: 680,
+    corpo: `<p class="lista-dica"><b>Virada</b>: a partir deste dia as compras vão para a fatura seguinte
+      (Nubank: a fatura vai de 10/11 a 09/12, então a virada é <b>10</b>). <b>Vencimento</b>: dia em que a fatura vence.
+      Olhe no app do banco — "melhor dia de compra" é o dia da virada. Deixe em branco o que não souber.</p>
+      <div class="tw"><table class="cfg-tab"><thead><tr><th>Cartão / Fonte</th><th>Virada</th><th>Vencimento</th><th>Exemplo</th></tr></thead><tbody>
+      ${nomes.map(c => { const x = _cfgCart[c] || {}; return `<tr data-c="${esc(c)}"><td>${esc(c)}</td>
+        <td><input type="number" min="1" max="31" class="cfg-vir" value="${x.dia_virada ?? ''}"></td>
+        <td><input type="number" min="1" max="31" class="cfg-ven" value="${x.dia_vencimento ?? ''}"></td>
+        <td class="cfg-ex">${exemplo(c, x.dia_virada, x.dia_vencimento)}</td></tr>`; }).join('')}
+      </tbody></table></div>`,
+    botoes: [{ rotulo: 'Cancelar' }, { rotulo: 'Salvar', classe: 'btn-pri', acao: async fechar => {
+      const ups = [];
+      m.querySelectorAll('tr[data-c]').forEach(tr => {
+        const c = tr.dataset.c, vir = parseInt(tr.querySelector('.cfg-vir').value) || null, ven = parseInt(tr.querySelector('.cfg-ven').value) || null;
+        if ((vir && (vir < 1 || vir > 31)) || (ven && (ven < 1 || ven > 31))) throw new Error(`${c}: dia deve ser de 1 a 31`);
+        const ant = _cfgCart[c];
+        if (vir || ven || ant) if (!ant || ant.dia_virada !== vir || ant.dia_vencimento !== ven)
+          ups.push({ cartao: c, dia_virada: vir, dia_vencimento: ven, atualizado_em: new Date().toISOString() });
+      });
+      if (ups.length) { const { error } = await sb.from('cartoes_config').upsert(ups, { onConflict: 'cartao' }); if (error) throw error; }
+      fechar(); aviso(ups.length ? `${ups.length} cartão(ões) atualizado(s)` : 'Nada mudou'); await render();
+    } }],
+  });
+  m.querySelectorAll('tr[data-c]').forEach(tr => tr.addEventListener('input', () => {
+    tr.querySelector('.cfg-ex').textContent = exemplo(tr.dataset.c, parseInt(tr.querySelector('.cfg-vir').value) || null, parseInt(tr.querySelector('.cfg-ven').value) || null);
+  }));
+}
+
+// ═══ CONFERIR FATURA (de/para banco × painel) ═════════════════════════════════
+// Lê a fatura exportada pelo banco (Nubank: Excel ou CSV com date,title,amount),
+// casa cada linha com as compras lançadas no painel PELO VALOR (data só desempata,
+// pois a parcela vem com a data da cobrança e o painel guarda a data da compra).
+//   ✅ conferido  · valor idêntico
+//   ≈  quase      · diferença de até R$ 0,10 (ex.: 192,54 × 192,52) → corrigir valor
+//   ➕ só na fatura · não lançado (ou lançado em outro mês) → lançar / trazer
+//   ➖ só no painel · lançado mas o banco não cobrou nesta fatura → mover p/ próxima
+const TOL_QUASE = 0.10;
+
+function abrirConferir(am) {
+  const cartoes = [...new Set([...Object.keys(_cfgCart), ..._dados.cartoes.map(r => r.cartao).filter(Boolean)])];
+  const padrao = _filtroCartao || (_conf?.am === am && _conf.cartao) || cartoes.find(c => /^nu/i.test(c)) || cartoes[0] || '';
+  const m = abrirModal({
+    titulo: `🔎 Conferir fatura · ${nomeMes(am)}`, largura: 560,
+    corpo: `<form class="fgrid" onsubmit="return false">
+      ${campo('Cartão *', selectLista('cartao', 'cartao', padrao, { obrig: true }), 'fspan')}
+      ${campo('Arquivo da fatura (Excel ou CSV) *', `<input type="file" name="arq" accept=".xlsx,.xls,.csv,.txt">`, 'fspan')}
+      <p class="fspan lista-dica" style="margin:0">No Nubank: app/site → Fatura → <b>Exportar fatura</b> (CSV) — ou a planilha que você já baixou.
+        Precisa ter as colunas de <b>data</b>, <b>descrição</b> e <b>valor</b>. A comparação é com a fatura de <b>${nomeMes(am)}</b> no painel.</p>
+    </form>`,
+    botoes: [{ rotulo: 'Cancelar' }, { rotulo: 'Conferir', classe: 'btn-pri', acao: async () => {
+      const cartao = m.querySelector('[name="cartao"]').value, arq = m.querySelector('[name="arq"]').files[0];
+      if (!cartao) throw new Error('Escolha o cartão');
+      if (!arq) throw new Error('Escolha o arquivo da fatura');
+      const linhas = await lerArquivoFatura(arq);
+      if (!linhas.length) throw new Error('Não encontrei lançamentos (data, descrição, valor) no arquivo');
+      _conf = { cartao, am, arquivo: arq.name, linhas };
+      await mostrarConferencia();
+    } }],
+  });
+}
+
+async function lerArquivoFatura(arq) {
+  const nome = arq.name.toLowerCase();
+  let aoa, XLSX = null;
+  if (/\.(csv|txt)$/.test(nome)) aoa = lerCSV(await arq.text());
+  else {
+    XLSX = await carregarXLSX();
+    const wb = XLSX.read(await arq.arrayBuffer(), { type: 'array' });
+    aoa = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: null });
+  }
+  const N = v => norm(v).trim();
+  const AC = { data: ['date', 'data', 'data da compra', 'data compra'],
+               tit: ['title', 'descricao', 'description', 'estabelecimento', 'lancamento', 'historico'],
+               val: ['amount', 'valor', 'valor (r$)', 'valor r$', 'valor em r$'] };
+  let ini = 0, col = { data: 0, tit: 1, val: 2 };
+  for (let i = 0; i < Math.min(15, aoa.length); i++) {
+    const h = (aoa[i] || []).map(N);
+    const ach = k => h.findIndex(x => AC[k].includes(x));
+    if (ach('data') >= 0 && ach('val') >= 0) { col = { data: ach('data'), tit: ach('tit') >= 0 ? ach('tit') : ach('data') + 1, val: ach('val') }; ini = i + 1; break; }
+  }
+  return aoa.slice(ini).map(l => ({
+    data: lerDataFatura(l?.[col.data]), titulo: String(l?.[col.tit] ?? '').trim(),
+    valor: typeof l?.[col.val] === 'number' ? Math.round(l[col.val] * 100) / 100 : parseValor(l?.[col.val]),
+  })).filter(l => l.data && l.valor != null && l.valor !== 0 && !/pagamento recebido/i.test(l.titulo));
+}
+function lerDataFatura(v) {
+  if (v == null || v === '') return null;
+  if (typeof v === 'number') return new Date(Date.UTC(1899, 11, 30) + Math.round(v) * 864e5).toISOString().slice(0, 10);
+  if (v instanceof Date) return `${v.getFullYear()}-${String(v.getMonth() + 1).padStart(2, '0')}-${String(v.getDate()).padStart(2, '0')}`;
+  const s = String(v).trim();
+  let x = s.match(/^(\d{4})-(\d{2})-(\d{2})/); if (x) return `${x[1]}-${x[2]}-${x[3]}`;
+  x = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/); if (x) return `${x[3]}-${x[2].padStart(2, '0')}-${x[1].padStart(2, '0')}`;
+  return null;
+}
+function lerCSV(txt) {
+  txt = txt.replace(/^﻿/, '');
+  const prim = txt.split(/\r?\n/)[0] || '';
+  const sep = (prim.match(/;/g) || []).length > (prim.match(/,/g) || []).length ? ';' : ',';
+  const out = []; let lin = [], cel = '', q = false;
+  for (let i = 0; i < txt.length; i++) {
+    const c = txt[i];
+    if (q) { if (c === '"' && txt[i + 1] === '"') { cel += '"'; i++; } else if (c === '"') q = false; else cel += c; }
+    else if (c === '"') q = true;
+    else if (c === sep) { lin.push(cel); cel = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && txt[i + 1] === '\n') i++; lin.push(cel); out.push(lin); lin = []; cel = ''; }
+    else cel += c;
+  }
+  if (cel || lin.length) { lin.push(cel); out.push(lin); }
+  return out;
+}
+
+// Casa fatura × painel. Retorna { ok:[{f,r}], quase:[{f,r}], soFatura:[{f, viz}], soPainel:[r] }
+function casarFatura(linhas, doMes, vizinhos) {
+  const F = linhas.map((f, i) => ({ ...f, i }));
+  const livres = new Set(doMes.map(r => r.id));
+  const dias = (f, r) => r.data_compra ? Math.abs(Date.parse(f.data) - Date.parse(r.data_compra)) / 864e5 : 999;
+  const ok = [], quase = [];
+  const passada = (tol, destino) => {
+    // ordem: linhas com menos candidatos primeiro (evita "roubar" o par de outra)
+    const pend = F.filter(f => !f.par).map(f => ({ f, n: doMes.filter(r => livres.has(r.id) && Math.abs(num(r.valor_parcela) - f.valor) <= tol).length }))
+      .filter(x => x.n).sort((a, b) => a.n - b.n);
+    for (const { f } of pend) {
+      const c = doMes.filter(r => livres.has(r.id) && Math.abs(num(r.valor_parcela) - f.valor) <= tol)
+        .sort((a, b) => Math.abs(num(a.valor_parcela) - f.valor) - Math.abs(num(b.valor_parcela) - f.valor) || dias(f, a) - dias(f, b));
+      if (!c.length) continue;
+      f.par = c[0]; livres.delete(c[0].id); destino.push({ f, r: c[0] });
+    }
+  };
+  passada(0.005, ok);
+  passada(TOL_QUASE, quase);
+  const usadosViz = new Set();
+  const soFatura = F.filter(f => !f.par).map(f => {
+    const viz = vizinhos.filter(r => !usadosViz.has(r.id) && Math.abs(num(r.valor_parcela) - f.valor) < 0.005)
+      .sort((a, b) => dias(f, a) - dias(f, b))[0] || null;
+    if (viz) usadosViz.add(viz.id);
+    return { f, viz };
+  });
+  const soPainel = doMes.filter(r => livres.has(r.id));
+  return { ok, quase, soFatura, soPainel };
+}
+
+async function mostrarConferencia() {
+  const { cartao, am, arquivo, linhas } = _conf;
+  const painel = await selectTodos(() => sb.from('cartoes').select('*').eq('cartao', cartao)
+    .gte('ano_mes', somaMes(am, -1)).lte('ano_mes', somaMes(am, 1)).order('data_compra').order('id'));
+  const doMes = painel.filter(r => r.ano_mes === am), vizinhos = painel.filter(r => r.ano_mes !== am);
+  const res = casarFatura(linhas, doMes, vizinhos);
+  const totF = linhas.reduce((a, l) => a + l.valor, 0), totP = doMes.reduce((a, r) => a + num(r.valor_parcela), 0);
+  const dif = Math.round((totP - totF) * 100) / 100;
+  const pont = linhas.length ? Math.round(res.ok.length / linhas.length * 100) : 0;
+  const prox = somaMes(am, 1);
+  const parcTxt = r => num(r.total_parcelas) > 1 ? ` · ${r.parcela_atual}/${r.total_parcelas}` : '';
+  const ladoF = f => `<div class="cf-lado"><small>${dataBR(f.data)}</small> ${esc(f.titulo)} <b>${fmt(f.valor)}</b></div>`;
+  const ladoP = r => `<div class="cf-lado"><small>${dataBR(r.data_compra)}</small> ${esc(r.descricao || r.categoria)}${parcTxt(r)} <b>${fmt(r.valor_parcela)}</b>
+    ${r.conferido ? '<span class="tag-conf">✓</span>' : ''}</div>`;
+  const naoConf = [...res.ok, ...res.quase].filter(x => !x.r.conferido).length;
+
+  const sec = (cls, tit, n, corpo, aberto = true) => n ? `<details class="cf-sec ${cls}" ${aberto ? 'open' : ''}><summary>${tit} <span>${n}</span></summary>${corpo}</details>` : '';
+  const m = abrirModal({
+    titulo: `🔎 Conferência · ${esc(nomeCartao(cartao))} · fatura de ${nomeMes(am)}`, largura: 940,
+    corpo: `
+      <div class="lanc-resumo">
+        <div class="lanc-chip"><span>Fatura do banco</span><b>${fmt(totF)}</b><small>${linhas.length} lançamentos</small></div>
+        <div class="lanc-chip"><span>Painel</span><b>${fmt(totP)}</b><small>${doMes.length} lançamentos</small></div>
+        <div class="lanc-chip ${Math.abs(dif) < 0.005 ? 'c-ok' : 'c-pend'}"><span>Diferença (painel − banco)</span><b>${fmt(dif)}</b></div>
+        <div class="lanc-chip ${pont === 100 ? 'c-ok' : ''}"><span>Pontuação</span><b>${pont}%</b><small>${res.ok.length} de ${linhas.length} batem</small></div>
+      </div>
+      <p class="lista-dica">Arquivo: ${esc(arquivo)}. Comparação pelo <b>valor</b>; a data só desempata (parcelas vêm com a data da cobrança).
+        ${Math.abs(dif) < 0.005 && !res.soFatura.length && !res.soPainel.length && !res.quase.length ? '<b>Tudo certo — painel e banco batem.</b>' : ''}</p>
+      ${sec('cf-quase', '≈ Quase iguais (centavos de diferença)', res.quase.length, res.quase.map(({ f, r }, k) => `<div class="cf-row">
+          ${ladoF(f)}<div class="cf-seta">≈</div>${ladoP(r)}
+          <div class="cf-acoes"><button class="btn btn-sm" data-acao="corrigir" data-k="${k}">Corrigir painel p/ ${fmt(f.valor)}</button></div></div>`).join(''))}
+      ${sec('cf-sofat', '➕ Só na fatura do banco (falta no painel)', res.soFatura.length, res.soFatura.map(({ f, viz }, k) => `<div class="cf-row">
+          ${ladoF(f)}<div class="cf-seta">→</div>
+          <div class="cf-lado cf-sug">${viz ? `Está na fatura de <b>${nomeMes(viz.ano_mes)}</b>: ${esc(viz.descricao || '')}${parcTxt(viz)}` : 'Não encontrado no painel'}</div>
+          <div class="cf-acoes">${viz ? `<button class="btn btn-sm btn-pri" data-acao="trazer" data-k="${k}">Trazer p/ ${nomeMes(am).split(' ')[0]}</button>` : ''}
+            <button class="btn btn-sm ${viz ? '' : 'btn-pri'}" data-acao="lancar" data-k="${k}">＋ Lançar</button></div></div>`).join(''))}
+      ${sec('cf-sopai', '➖ Só no painel (o banco não cobrou nesta fatura)', res.soPainel.length, res.soPainel.map((r, k) => {
+          const sug = faturaSugerida(cartao, r.data_compra);
+          const dica = sug && sug > am && num(r.parcela_atual) <= 1 ? `<small class="dica-alerta">pela data, é da fatura de ${nomeMes(sug)}</small>` : '';
+          return `<div class="cf-row">${ladoP(r)}${dica}
+          <div class="cf-acoes"><button class="btn btn-sm btn-pri" data-acao="proxima" data-k="${k}">→ ${nomeMes(prox).split(' ')[0]}${num(r.total_parcelas) > 1 ? ' (e próximas)' : ''}</button>
+            <button class="btn btn-sm" data-acao="editar" data-k="${k}">✎</button></div></div>`; }).join(''))}
+      ${sec('cf-ok', '✅ Conferidos (valor idêntico)', res.ok.length, res.ok.map(({ f, r }) => `<div class="cf-row">${ladoF(f)}<div class="cf-seta">=</div>${ladoP(r)}</div>`).join(''), false)}`,
+    botoes: [{ rotulo: 'Fechar' }, { rotulo: '↺ Outro arquivo', acao: async () => abrirConferir(am) },
+      ...(naoConf ? [{ rotulo: `✓ Marcar ${naoConf} como conferido(s)`, classe: 'btn-pri', acao: async () => {
+        const ids = [...res.ok, ...res.quase].filter(x => !x.r.conferido).map(x => x.r.id);
+        for (let i = 0; i < ids.length; i += 100) {
+          const { error } = await sb.from('cartoes').update({ conferido: true, conferido_em: new Date().toISOString() }).in('id', ids.slice(i, i + 100));
+          if (error) throw new Error(/conferido/.test(error.message) ? `Falta rodar o script ${SCRIPT_SQL} no Supabase` : error.message);
+        }
+        aviso(`${ids.length} lançamento(s) marcados como conferidos`); depois();
+      } }] : [])],
+  });
+  const depois = async () => { await mostrarConferencia(); render(); };
+  const agir = fn => async e => {
+    const b = e.currentTarget; b.disabled = true;
+    try { await fn(+b.dataset.k); } catch (err) { console.error(err); aviso(err.message || 'Erro', 'erro'); b.disabled = false; }
+  };
+  const on = (acao, fn) => m.querySelectorAll(`[data-acao="${acao}"]`).forEach(b => b.addEventListener('click', agir(fn)));
+  on('corrigir', async k => {
+    const { f, r } = res.quase[k];
+    const { error } = await sb.from('cartoes').update({ valor_parcela: f.valor,
+      valor_total: num(r.total_parcelas) > 1 ? r.valor_total : f.valor }).eq('id', r.id);
+    if (error) throw error;
+    aviso(`Valor corrigido para ${fmt(f.valor)}`); await depois();
+  });
+  on('trazer', async k => {
+    const { viz } = res.soFatura[k];
+    const n = await moverCompra(viz, am, true);
+    aviso(n > 1 ? `${n} parcelas trazidas (a partir de ${nomeMes(am)})` : `Trazida para ${nomeMes(am)}`); await depois();
+  });
+  on('lancar', async k => {
+    const { f } = res.soFatura[k];
+    const p = f.titulo.match(/parcela\s*(\d+)\s*\/\s*(\d+)/i);
+    formCompraNova(am, { cartao, data_compra: f.data, fatura: am, valor: f.valor,
+      descricao: f.titulo.replace(/\s*-\s*parcela\s*\d+\s*\/\s*\d+/i, '').trim(),
+      parcela_atual: p ? +p[1] : 1, total_parcelas: p ? +p[2] : 1 }, depois);
+  });
+  on('proxima', async k => {
+    const r = res.soPainel[k];
+    const n = await moverCompra(r, prox, true);
+    aviso(n > 1 ? `${n} parcelas movidas (a partir de ${nomeMes(prox)})` : `Movida para a fatura de ${nomeMes(prox)}`); await depois();
+  });
+  on('editar', async k => formCompraEditar(am, res.soPainel[k], depois));
 }
 
 // ═══ SALÁRIOS ═════════════════════════════════════════════════════════════════
