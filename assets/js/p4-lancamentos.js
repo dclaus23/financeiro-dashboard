@@ -355,7 +355,7 @@ async function copiarFixos(am) {
   const fixosAnt = await selectTodos(() => sb.from('gastos').select('*').eq('ano_mes', ant).eq('tipo_gasto', 'Fixo').order('id'));
   const chave = r => `${r.categoria}|${(r.descricao||'').trim().toLowerCase()}|${r.responsavel}`;
   const ja = new Set(_dados.gastos.map(chave));
-  const novos = fixosAnt.filter(r => !ja.has(chave(r)));
+  const novos = fixosAnt.filter(r => !ja.has(chave(r)) && !(r.ref || '').startsWith('caixinha'));   // caixinha tem plano próprio (🐷)
   if (!fixosAnt.length) return aviso(`${nomeMes(ant)} não tem gastos fixos`, 'erro');
   if (!novos.length) return aviso('Todos os fixos do mês anterior já estão neste mês');
   const lista = novos.map(r => `• ${esc(r.descricao || r.categoria)} — ${fmt(r.valor)}`).join('<br>');

@@ -64,7 +64,7 @@ export async function render() {
   const futuros = []; for (let i = 0; i <= 12; i++) futuros.push(somaMes(atual, i));
 
   const [g, c, s, cf, posMes] = await Promise.all([
-    selectTodos(() => sb.from('gastos').select('ano_mes, categoria, descricao, valor, tipo_gasto').in('ano_mes', meses).order('id')),
+    selectTodos(() => sb.from('gastos').select('ano_mes, categoria, descricao, valor, tipo_gasto, ref').in('ano_mes', meses).order('id')),
     selectTodos(() => sb.from('cartoes').select('ano_mes, categoria, descricao, valor_parcela, total_parcelas, responsavel').in('ano_mes', meses).order('id')),
     selectTodos(() => sb.from('salarios').select('ano_mes, tipo_provento, responsavel, valor_bruto, valor_liquido').in('ano_mes', meses).order('id')),
     selectTodos(() => sb.from('cartoes').select('ano_mes, valor_parcela, total_parcelas, descricao').in('ano_mes', futuros).order('id')),
@@ -98,6 +98,7 @@ function diagnostico({ meses, atual, g, c, s, cf, patrimonio, ultPos }) {
 
   const fixosCat = {};
   g.forEach(r => {
+    if ((r.ref || '').startsWith('caixinha')) return;   // depósito na caixinha 40k é poupança, não gasto
     const v = num(r.valor);
     if (r.tipo_gasto === 'Fixo') {
       porMes[r.ano_mes].fixo += v;

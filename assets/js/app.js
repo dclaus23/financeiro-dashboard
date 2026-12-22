@@ -6,9 +6,10 @@ import { render as renderP3 } from './p3-carteira.js';
 import { render as renderP4 } from './p4-lancamentos.js';
 import { render as renderP5 } from './p5-dizimo.js';
 import { render as renderP6 } from './p6-estudo.js';
+import { render as renderP7, pendencias as pendenciasCaixinha } from './p7-caixinha.js';
 
 // Páginas de lançamento têm seletor de mês próprio (qualquer mês, inclusive futuros)
-const PAGINAS_LANC = ['p4', 'p5', 'p6'];
+const PAGINAS_LANC = ['p4', 'p5', 'p6', 'p7'];
 
 let _disponiveis = [];    // 'AAAA-MM' com dados para a página atual
 let _ano  = null;         // 'AAAA'
@@ -36,6 +37,7 @@ async function afterLogin() {
   document.getElementById('loginModal')?.remove();
   document.getElementById('appShell').style.display = 'block';
 
+  window.atualizarAlertaCaixinha();
   try {
     await carregarDisponiveis();
     if (!_disponiveis.length) {
@@ -162,7 +164,7 @@ async function renderPage() {
   setDot('spin', 'Carregando...');
   document.body.classList.toggle('pag-lanc', PAGINAS_LANC.includes(_page));
   if (PAGINAS_LANC.includes(_page)) {
-    try { await (_page === 'p4' ? renderP4() : _page === 'p5' ? renderP5() : renderP6()); setDot('ok', 'Atualizado'); }
+    try { await ({ p4: renderP4, p5: renderP5, p6: renderP6, p7: renderP7 }[_page])(); setDot('ok', 'Atualizado'); }
     catch (err) { setDot('err', 'Erro ao carregar'); console.error(err); }
     return;
   }
@@ -244,5 +246,13 @@ sb.channel('mudancas')
       await carregarDisponiveis();
     })
   .subscribe();
+
+// Bolinha vermelha no menu 🐷 quando a conta da semana (ou alguma atrasada) está pendente
+window.atualizarAlertaCaixinha = async () => {
+  const n = await pendenciasCaixinha();
+  const b = document.getElementById('pgCaixinha');
+  if (b) { b.classList.toggle('tem-alerta', n > 0); b.title = n ? `${n} conta(s) da caixinha pendente(s)` : ''; }
+  document.getElementById('btnMenu')?.classList.toggle('tem-alerta', n > 0);
+};
 
 boot();
