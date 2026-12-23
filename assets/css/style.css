@@ -773,3 +773,9 @@ tr.est-nasc td { background: var(--pbg) !important; }
   .cx-meses { grid-template-columns: repeat(6, 1fr); }
   .cx-sem-btn { width: 100%; }
 }
+
+.cx-meses12 { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; }
+.cx-meses12 .cx-sem { min-height: 64px; }
+.cx-sem small { font-size: 10.5px; color: var(--t3); }
+.cx-sem.st-sem { opacity: .5; cursor: default; }
+@media (max-width: 700px) { .cx-meses12 { grid-template-columns: repeat(3, 1fr); } }

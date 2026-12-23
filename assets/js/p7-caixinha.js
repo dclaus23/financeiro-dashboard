@@ -1,101 +1,90 @@
 import { sb, selectTodos } from './supabase-client.js';
 import { fmt, num } from './utils.js';
-import { nomeMes, somaMes, mesAtualCal, esc, parseValor, valorInput, aviso, abrirModal, confirmar, ehAdmin, lerForm } from './ui.js';
+import { nomeMes, mesAtualCal, somaMes, esc, parseValor, valorInput, aviso, abrirModal, confirmar, ehAdmin, lerForm } from './ui.js';
 
-// ─── Página 7 · Caixinha 40k (2027) ───────────────────────────────────────────
-// Guardar R$ 40 mil em 2027 com um depósito por semana na caixinha do Nubank.
-// Cada semana (domingo → sábado) é uma CONTA: uma linha em `gastos` do tipo Fixo,
-// categoria Investimentos, ligada pelo campo ref = "caixinha40k:2027:sNN".
-// Assim ela aparece em Lançamentos → Gastos como conta a pagar, entra no saldo do
-// mês e marcar "Pago" lá ou aqui é a mesma coisa. Depósitos extras (13º, bônus)
-// usam ref "caixinha40k:2027:extra:<id>".
+// ─── Página 7 · Caixinha (guardar dinheiro) ───────────────────────────────────
+// Uma meta por ano (tabela caixinha_metas, editável). A meta vira uma CONTA MENSAL
+// de valor fixo: uma linha por mês em `gastos` (Fixo · Investimentos), com
+// ref = "caixinha:<ano>:mMM" e data = dia do vencimento. Assim ela aparece em
+// Lançamentos → Gastos, entra no saldo do mês e marcar "Pago" lá ou aqui é igual.
+// Depósito extra (13º, bônus): ref = "caixinha:<ano>:extra:<id>", tipo Pontual.
 
-export const META = 40000;
-export const ANO = 2027;
-export const PREFIXO = `caixinha40k:${ANO}`;
-const CAT = 'Investimentos', CONTA = 'Nu Ultravioleta (David)', RESP = 'David', DESC = 'Caixinha Nubank 40k';
+const CAT = 'Investimentos', CONTA = 'Nu Ultravioleta (David)', RESP = 'David', DESC = 'Caixinha Nubank';
+const SCRIPT_SQL = 'supabase/2026-12-22_caixinha_metas.sql';
+const ANO_MIN = 2027;
 
 const pad = n => String(n).padStart(2, '0');
 const r2 = v => Math.round(v * 100) / 100;
-const iso = ms => new Date(ms).toISOString().slice(0, 10);
-const addDias = (s, n) => iso(Date.parse(s + 'T00:00:00Z') + n * 864e5);
-const dm = s => `${s.slice(8, 10)}/${s.slice(5, 7)}`;
 const dataBR = s => s ? s.split('-').reverse().join('/') : '';
-export const hojeLocal = () => { const t = new Date(); return `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}`; };
+const dm = s => `${s.slice(8, 10)}/${s.slice(5, 7)}`;
 const MES_CURTO = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
+export const hojeLocal = () => { const t = new Date(); return `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}`; };
+const prefixo = ano => `caixinha:${ano}`;
+// Ano padrão: o atual; em dezembro já mostra o próximo (é quando se planeja)
+const anoPadrao = () => { const h = hojeLocal(); const a = +h.slice(0, 4); return Math.max(ANO_MIN, +h.slice(5, 7) === 12 ? a + 1 : a); };
 
-// As 52 semanas que COMEÇAM (domingo) no ano: 03/01/2027 … 26/12/2027.
-export function semanasDoAno(ano = ANO) {
-  let d = `${ano}-01-01`;
-  while (new Date(d + 'T00:00:00Z').getUTCDay() !== 0) d = addDias(d, 1);
+// Meses com conta no ano (do mês de início a dezembro)
+export function mesesDoAno(ano, inicio = 1, dia = 15) {
   const out = [];
-  for (let n = 1; d.startsWith(String(ano)); n++, d = addDias(d, 7))
-    out.push({ n, ini: d, fim: addDias(d, 6), am: d.slice(0, 7), ref: `${PREFIXO}:s${pad(n)}` });
+  for (let m = inicio; m <= 12; m++) {
+    const am = `${ano}-${pad(m)}`;
+    out.push({ m, am, venc: `${am}-${pad(dia)}`, ref: `${prefixo(ano)}:m${pad(m)}` });
+  }
   return out;
 }
-const SEMANAS = semanasDoAno();
-
-// ─── Plano: valor de cada semana (soma exata = alvo) ──────────────────────────
-// fixo      → mesmo valor toda semana
-// crescente → começa em `inicial` e sobe um pouco por semana (escada)
-// leve      → semanas até `ateMes` com valor `leve` (chegada do Matias), o resto compensa
-export function planoValores(semanas, alvo, modo, p = {}) {
-  const n = semanas.length;
-  if (!n) return [];
-  let v;
-  if (modo === 'crescente') {
-    const media = alvo / n, a = num(p.inicial), b = 2 * media - a;
-    if (a <= 0 || b <= 0) throw new Error(`Valor inicial precisa ficar entre R$ 1 e ${fmt(2 * media)}`);
-    v = semanas.map((_, k) => r2(n === 1 ? alvo : a + (b - a) * k / (n - 1)));
-  } else if (modo === 'leve') {
-    const leves = semanas.filter(s => s.am <= p.ateMes).length, resto = n - leves;
-    const vl = num(p.leve);
-    if (!resto) throw new Error('Deixe pelo menos um mês fora do período leve');
-    const vn = (alvo - vl * leves) / resto;
-    if (vl <= 0 || vn <= 0) throw new Error('Valor leve alto demais para a meta');
-    v = semanas.map(s => r2(s.am <= p.ateMes ? vl : Math.floor(vn * 100) / 100));
-  } else {
-    const base = Math.floor(alvo / n * 100) / 100;
-    v = semanas.map(() => base);
-  }
-  v[n - 1] = r2(alvo - v.slice(0, -1).reduce((a, x) => a + x, 0));   // centavos na última
+// Divide um total em n parcelas iguais (centavos que sobram vão para a última)
+export function dividir(total, n) {
+  if (n <= 0) return [];
+  const base = Math.floor(total / n * 100) / 100;
+  const v = Array(n).fill(base);
+  v[n - 1] = r2(total - base * (n - 1));
   return v;
 }
 
 // ─── Estado ───────────────────────────────────────────────────────────────────
-let _rows = [];          // linhas de gastos da caixinha
+let _ano = null;
+let _metas = [];         // caixinha_metas (todas)
+let _semTabela = false;  // script SQL ainda não rodado
+let _rows = [];          // linhas de gastos da caixinha do ano
 let _admin = false;
-let _renda = 0;          // renda recorrente (mediana mensal, últimos 6 meses fechados)
-let _setup = { modo: 'fixo', inicial: 400, leve: 400, ateMes: `${ANO}-04` };
+let _renda = 0;
 
-async function carregar() {
-  _rows = await selectTodos(() => sb.from('gastos').select('*').like('ref', `${PREFIXO}:%`).order('data').order('id'));
-  return _rows;
+async function carregar(ano) {
+  const [mt, rows] = await Promise.all([
+    sb.from('caixinha_metas').select('*').order('ano'),
+    selectTodos(() => sb.from('gastos').select('*').like('ref', `${prefixo(ano)}:%`).order('data').order('id')),
+  ]);
+  _semTabela = !!mt.error;
+  _metas = mt.data || [];
+  _rows = rows;
 }
+const metaDo = ano => _metas.find(x => x.ano === ano) || null;
 
-// Situação de cada semana em relação a hoje
-function montar(hoje = hojeLocal()) {
+function montar(ano, hoje = hojeLocal()) {
+  const cfg = metaDo(ano);
   const porRef = Object.fromEntries(_rows.map(r => [r.ref, r]));
-  const semanas = SEMANAS.map(s => {
-    const r = porRef[s.ref] || null;
+  const meses = Array.from({ length: 12 }, (_, i) => {
+    const am = `${ano}-${pad(i + 1)}`, ref = `${prefixo(ano)}:m${pad(i + 1)}`, r = porRef[ref] || null;
+    const venc = r?.data || `${am}-${pad(cfg?.dia_vencimento || 15)}`;
     const pago = r?.pago === 'SIM';
-    const status = !r ? 'sem' : pago ? 'paga' : hoje > s.fim ? 'atrasada' : hoje >= s.ini ? 'atual' : 'futura';
-    return { ...s, r, pago, status, valor: num(r?.valor) };
+    const status = !r ? 'sem' : pago ? 'paga' : hoje > venc ? 'atrasada' : hoje.slice(0, 7) === am ? 'atual' : 'futura';
+    return { m: i + 1, am, ref, r, venc, pago, status, valor: num(r?.valor) };
   });
-  const extras = _rows.filter(r => r.ref?.startsWith(`${PREFIXO}:extra`));
-  const extrasPagos = extras.filter(r => r.pago === 'SIM').reduce((a, r) => a + num(r.valor), 0);
-  const guardado = r2(semanas.filter(s => s.pago).reduce((a, s) => a + s.valor, 0) + extrasPagos);
-  const atual = semanas.find(s => hoje >= s.ini && hoje <= s.fim) || null;
-  const atrasadas = semanas.filter(s => s.status === 'atrasada');
-  return { semanas, extras, extrasPagos, guardado, atual, atrasadas, temPlano: semanas.some(s => s.r) };
+  const extras = _rows.filter(r => r.ref?.startsWith(`${prefixo(ano)}:extra`));
+  const extrasPagos = r2(extras.filter(r => r.pago === 'SIM').reduce((a, r) => a + num(r.valor), 0));
+  const guardado = r2(meses.filter(x => x.pago).reduce((a, x) => a + x.valor, 0) + extrasPagos);
+  const comConta = meses.filter(x => x.r);
+  return { cfg, meses, comConta, extras, extrasPagos, guardado,
+    atual: meses.find(x => x.am === hoje.slice(0, 7) && x.r) || null,
+    atrasadas: meses.filter(x => x.status === 'atrasada'), temPlano: comConta.length > 0 };
 }
 
-// Usado pelo menu (bolinha vermelha) e pelo lembrete
+// Menu: bolinha vermelha quando a conta deste mês (ou alguma atrasada) está pendente
 export async function pendencias() {
   try {
-    await carregar();
-    const m = montar();
-    return m.atrasadas.length + (m.atual && !m.atual.pago && m.atual.r ? 1 : 0);
+    const hoje = hojeLocal(), ano = +hoje.slice(0, 4);
+    const rows = await selectTodos(() => sb.from('gastos').select('ref, data, pago').like('ref', `${prefixo(ano)}:m%`).order('id'));
+    return rows.filter(r => r.pago !== 'SIM' && (r.data < hoje || r.data.slice(0, 7) === hoje.slice(0, 7))).length;
   } catch { return 0; }
 }
 
@@ -103,157 +92,166 @@ export async function pendencias() {
 export async function render() {
   const el = document.getElementById('p7');
   el.innerHTML = `<div style="padding:40px;text-align:center"><div class="spinner"></div></div>`;
+  if (_ano == null) _ano = anoPadrao();
   const atual = mesAtualCal();
-  const meses = []; for (let i = 6; i >= 1; i--) meses.push(somaMes(atual, -i));
+  const mesesRenda = []; for (let i = 6; i >= 1; i--) mesesRenda.push(somaMes(atual, -i));
   const [admin, , sal] = await Promise.all([
-    ehAdmin(), carregar(),
-    selectTodos(() => sb.from('salarios').select('ano_mes, tipo_provento, valor_bruto, valor_liquido').in('ano_mes', meses).order('id')),
+    ehAdmin(), carregar(_ano),
+    selectTodos(() => sb.from('salarios').select('ano_mes, tipo_provento, valor_bruto, valor_liquido').in('ano_mes', mesesRenda).order('id')),
   ]);
   _admin = admin;
-  const porMes = meses.map(m => sal.filter(r => r.ano_mes === m && ['Salário', 'Plantão'].includes(r.tipo_provento))
+  const porMes = mesesRenda.map(m => sal.filter(r => r.ano_mes === m && ['Salário', 'Plantão'].includes(r.tipo_provento))
     .reduce((a, r) => a + num(r.valor_liquido ?? r.valor_bruto), 0)).filter(v => v > 0).sort((a, b) => a - b);
   _renda = porMes.length ? (porMes.length % 2 ? porMes[(porMes.length - 1) / 2] : (porMes[porMes.length / 2 - 1] + porMes[porMes.length / 2]) / 2) : 0;
 
-  const m = montar();
+  const m = montar(_ano);
+  const anoMax = Math.max(anoPadrao() + 1, ...(_metas.map(x => x.ano)));
   el.innerHTML = `<div class="sec cx">
-    <div class="sec-title">🐷 Caixinha 40k · ${ANO}</div>
-    <p class="lista-dica">Meta: guardar <b>${fmt(META)}</b> em ${ANO} na <b>caixinha do Nubank</b>, com um depósito por semana
-      (semana = <b>domingo a sábado</b>). Cada depósito é tratado como uma <b>conta fixa</b>: aparece em Lançamentos → Gastos,
-      entra no saldo do mês e não é para resgatar.</p>
+    <div class="lanc-top">
+      <div>
+        <div class="sec-title" style="margin-bottom:6px">🐷 Caixinha · guardar dinheiro</div>
+        <div class="mes-nav">
+          <button class="mes-btn" id="cxAnoAnt" ${_ano <= ANO_MIN ? 'disabled' : ''} aria-label="Ano anterior">‹</button>
+          <span class="mes-lbl">${_ano}</span>
+          <button class="mes-btn" id="cxAnoProx" ${_ano >= anoMax ? 'disabled' : ''} aria-label="Próximo ano">›</button>
+        </div>
+      </div>
+    </div>
+    <p class="lista-dica">Uma <b>meta por ano</b>, dividida em uma <b>conta mensal de valor fixo</b> para depositar na caixinha do Nubank.
+      A conta aparece em Lançamentos → Gastos, entra no saldo do mês e não é para resgatar.</p>
+    ${_semTabela ? `<div class="cx-alerta">⚠ Falta rodar o script <b>${SCRIPT_SQL}</b> no Supabase (SQL Editor) para salvar as metas.</div>` : ''}
     <div id="cxCorpo"></div>
   </div>`;
-  const corpo = document.getElementById('cxCorpo');
-  if (!m.temPlano) desenharSetup(corpo); else desenharPainel(corpo, m);
+  el.querySelector('#cxAnoAnt').addEventListener('click', () => { _ano--; render(); });
+  el.querySelector('#cxAnoProx').addEventListener('click', () => { _ano++; render(); });
+  const corpo = el.querySelector('#cxCorpo');
+  if (!m.temPlano) desenharSetup(corpo, m); else desenharPainel(corpo, m);
 }
 
-// ─── Antes do plano: escolher o jeito de guardar ──────────────────────────────
-function desenharSetup(el) {
-  const s = _setup;
-  let vals = null, erro = '';
-  try { vals = planoValores(SEMANAS, META, s.modo, s); } catch (e) { erro = e.message; }
-  const mesesAno = Array.from({ length: 12 }, (_, i) => `${ANO}-${pad(i + 1)}`);
-  const porMes = mesesAno.map(am => {
-    const idx = SEMANAS.map((x, i) => x.am === am ? i : -1).filter(i => i >= 0);
-    return { am, n: idx.length, total: vals ? r2(idx.reduce((a, i) => a + vals[i], 0)) : 0 };
-  });
-  const maxMes = Math.max(...porMes.map(x => x.total));
-  const opt = (v, t, d) => `<label class="cx-modo ${s.modo === v ? 'ativo' : ''}"><input type="radio" name="modo" value="${v}" ${s.modo === v ? 'checked' : ''}>
-    <b>${t}</b><span>${d}</span></label>`;
+function pctRenda(mensal) {
+  if (!_renda) return '';
+  const p = mensal / _renda * 100;
+  return `<div class="${p > 15 ? 'cx-alerta' : 'cx-ok'}">${p > 15 ? '⚠' : '✓'} ${fmt(mensal)}/mês = <b>${p.toFixed(1)}%</b> da renda recorrente
+    (≈ ${fmt(_renda)}/mês, mediana dos últimos 6 meses).
+    ${p > 15 ? 'Confira no 🧭 Estudo &amp; Plano se cabe na sobra do mês — é melhor uma conta menor que você paga todo mês do que uma maior que atrasa.' : 'Confira no 🧭 Estudo &amp; Plano se cabe na sobra do mês.'}</div>`;
+}
+
+// ─── Antes do plano: definir a meta do ano ────────────────────────────────────
+function desenharSetup(el, m) {
+  const hoje = hojeLocal();
+  const cfg = m.cfg || {};
+  const inicioMin = +hoje.slice(0, 4) === _ano ? +hoje.slice(5, 7) : 1;
+  const estado = { meta: cfg.meta ?? '', dia: cfg.dia_vencimento ?? 15, inicio: Math.max(cfg.mes_inicio ?? 1, inicioMin) };
   el.innerHTML = `
     <div class="cx-card">
-      <h3>1. Como você quer guardar?</h3>
-      <form id="cxForm" onsubmit="return false">
-        <div class="cx-modos">
-          ${opt('fixo', 'Valor fixo', `${fmt(planoValores(SEMANAS, META, 'fixo')[0])} toda semana — a mesma "conta" o ano todo.`)}
-          ${opt('crescente', 'Escada crescente', 'Começa menor e sobe um pouco a cada semana.')}
-          ${opt('leve', 'Leve no começo (Matias)', 'Semanas menores nos primeiros meses; o resto do ano compensa.')}
-        </div>
-        <div class="fgrid" style="margin-top:12px">
-          ${s.modo === 'crescente' ? `<label class="fcampo"><span>Valor da 1ª semana (R$)</span>
-            <input type="text" inputmode="decimal" name="inicial" value="${valorInput(s.inicial)}"></label>` : ''}
-          ${s.modo === 'leve' ? `<label class="fcampo"><span>Valor nas semanas leves (R$)</span>
-              <input type="text" inputmode="decimal" name="leve" value="${valorInput(s.leve)}"></label>
-            <label class="fcampo"><span>Leve até</span><select name="ateMes">
-              ${mesesAno.slice(0, 11).map(am => `<option value="${am}" ${am === s.ateMes ? 'selected' : ''}>${nomeMes(am)}</option>`).join('')}</select></label>` : ''}
-        </div>
+      <h3>Meta de ${_ano}</h3>
+      <form class="fgrid" id="cxForm" onsubmit="return false">
+        <label class="fcampo"><span>Quanto guardar no ano (R$)</span><input type="text" inputmode="decimal" name="meta" value="${valorInput(estado.meta)}" placeholder="Ex.: 12.000,00"></label>
+        <label class="fcampo"><span>…ou valor por mês (R$)</span><input type="text" inputmode="decimal" name="mensal" placeholder="Ex.: 1.000,00"></label>
+        <label class="fcampo"><span>Dia da conta no mês</span><input type="number" name="dia" min="1" max="28" value="${estado.dia}"></label>
+        <label class="fcampo"><span>Começar em</span><select name="inicio">${Array.from({ length: 12 }, (_, i) => i + 1).filter(x => x >= inicioMin)
+          .map(x => `<option value="${x}" ${x === estado.inicio ? 'selected' : ''}>${nomeMes(`${_ano}-${pad(x)}`)}</option>`).join('')}</select></label>
       </form>
-    </div>
-    <div class="cx-card">
-      <h3>2. Como fica</h3>
-      ${erro ? `<p class="dica-alerta">⚠ ${esc(erro)}</p>` : `
-      <div class="lanc-resumo">
-        <div class="lanc-chip"><span>Semanas</span><b>${SEMANAS.length}</b><small>${dataBR(SEMANAS[0].ini)} a ${dataBR(SEMANAS.at(-1).fim)}</small></div>
-        <div class="lanc-chip"><span>Conta semanal</span><b>${fmt(Math.min(...vals))}${Math.min(...vals) !== Math.max(...vals) ? ' – ' + fmt(Math.max(...vals)) : ''}</b></div>
-        <div class="lanc-chip"><span>Média por mês</span><b>${fmt(META / 12)}</b>${_renda ? `<small>${Math.round(META / 12 / _renda * 100)}% da renda recorrente</small>` : ''}</div>
-        <div class="lanc-chip c-ok"><span>Total no fim do ano</span><b>${fmt(META)}</b></div>
-      </div>
-      ${viabilidadeHTML(maxMes)}
-      <div class="cx-meses">${porMes.map(x => `<div class="cx-mes-bar" title="${nomeMes(x.am)}: ${x.n} semanas">
-          <div class="cx-bar"><i style="height:${maxMes ? x.total / maxMes * 100 : 0}%"></i></div>
-          <b>${fmt(x.total).replace('R$', '').trim()}</b><span>${MES_CURTO[+x.am.slice(5) - 1]} · ${x.n}s</span></div>`).join('')}</div>
-      <p class="lista-dica">Meses com 5 domingos (Jan, Mai, Ago, Out) têm 5 contas.</p>`}
-      <div class="lanc-acoes"><button class="btn btn-pri" id="cxCriar" ${erro ? 'disabled' : ''}>✓ Criar plano: ${SEMANAS.length} contas semanais</button></div>
+      <div id="cxPrev" style="margin-top:12px"></div>
+      <div class="lanc-acoes" style="margin-top:12px"><button class="btn btn-pri" id="cxCriar" disabled>✓ Criar as contas de ${_ano}</button></div>
     </div>`;
   const form = el.querySelector('#cxForm');
-  form.addEventListener('change', () => {
+  const calc = () => {
     const o = lerForm(form);
-    o.modo = form.querySelector('input[name="modo"]:checked')?.value || 'fixo';
-    _setup = { ..._setup, modo: o.modo, ...(o.inicial != null ? { inicial: parseValor(o.inicial) } : {}),
-      ...(o.leve != null ? { leve: parseValor(o.leve) } : {}), ...(o.ateMes ? { ateMes: o.ateMes } : {}) };
-    desenharSetup(el);
+    const n = 13 - (+o.inicio || 1);
+    let meta = parseValor(o.meta);
+    return { meta, n, dia: Math.min(28, Math.max(1, parseInt(o.dia) || 15)), inicio: +o.inicio || 1 };
+  };
+  const prev = () => {
+    const c = calc();
+    const ok = c.meta > 0;
+    el.querySelector('#cxCriar').disabled = !ok || _semTabela;
+    if (!ok) { el.querySelector('#cxPrev').innerHTML = '<p class="lista-dica">Informe a meta do ano ou o valor por mês.</p>'; return; }
+    const v = dividir(c.meta, c.n);
+    el.querySelector('#cxPrev').innerHTML = `
+      <div class="lanc-resumo">
+        <div class="lanc-chip"><span>Conta mensal</span><b>${fmt(v[0])}</b>${v.at(-1) !== v[0] ? `<small>dez: ${fmt(v.at(-1))}</small>` : ''}</div>
+        <div class="lanc-chip"><span>Contas</span><b>${c.n}</b><small>${MES_CURTO[c.inicio - 1]} a Dez · todo dia ${c.dia}</small></div>
+        <div class="lanc-chip c-ok"><span>Total no fim do ano</span><b>${fmt(c.meta)}</b></div>
+      </div>${pctRenda(v[0])}`;
+  };
+  // meta ↔ mensal ficam ligados
+  form.querySelector('[name="mensal"]').addEventListener('input', e => {
+    const v = parseValor(e.target.value), c = calc();
+    form.querySelector('[name="meta"]').value = v > 0 ? valorInput(r2(v * c.n)) : '';
+    prev();
   });
+  form.querySelector('[name="meta"]').addEventListener('input', () => { form.querySelector('[name="mensal"]').value = ''; prev(); });
+  form.addEventListener('change', e => {
+    if (e.target.name === 'inicio') { const mv = parseValor(form.querySelector('[name="mensal"]').value); if (mv > 0) form.querySelector('[name="meta"]').value = valorInput(r2(mv * calc().n)); }
+    prev();
+  });
+  prev();
   el.querySelector('#cxCriar').addEventListener('click', async () => {
-    if (!await confirmar(`Criar <b>${SEMANAS.length}</b> contas semanais (Fixo · ${CAT}) em Lançamentos → Gastos, de ${dataBR(SEMANAS[0].ini)} a ${dataBR(SEMANAS.at(-1).fim)},
-      somando <b>${fmt(META)}</b>?<br><small>Elas entram como pendentes e passam a contar no saldo de cada mês.</small>`, { rotulo: 'Criar plano' })) return;
-    const linhas = SEMANAS.map((s, i) => linhaSemana(s, vals[i]));
+    const c = calc();
+    const v = dividir(c.meta, c.n);
+    if (!await confirmar(`Criar <b>${c.n}</b> contas mensais de <b>${fmt(v[0])}</b> (Fixo · ${CAT}) em Lançamentos → Gastos,
+        de ${nomeMes(`${_ano}-${pad(c.inicio)}`)} a Dezembro ${_ano}, vencendo todo dia ${c.dia}, somando <b>${fmt(c.meta)}</b>?`, { rotulo: 'Criar contas' })) return;
+    const { error: e1 } = await sb.from('caixinha_metas').upsert({ ano: _ano, meta: c.meta, dia_vencimento: c.dia, mes_inicio: c.inicio,
+      atualizado_em: new Date().toISOString() }, { onConflict: 'ano' });
+    if (e1) return aviso(e1.message, 'erro');
+    const linhas = mesesDoAno(_ano, c.inicio, c.dia).map((x, i) => linhaMes(x, v[i]));
     const { error } = await sb.from('gastos').insert(linhas);
     if (error) return aviso(error.message, 'erro');
-    aviso('Plano criado — 52 contas semanais'); await render(); window.atualizarAlertaCaixinha?.();
+    aviso(`${linhas.length} contas criadas 🐷`); await render(); window.atualizarAlertaCaixinha?.();
   });
 }
 
-function viabilidadeHTML(maxMes) {
-  if (!_renda) return '';
-  const pct = META / 12 / _renda * 100;
-  const cls = pct > 30 ? 'cx-alerta' : 'cx-ok';
-  return `<div class="${cls}">${pct > 30 ? '⚠' : '✓'} Renda recorrente ≈ <b>${fmt(_renda)}</b>/mês (mediana dos últimos 6 meses).
-    A caixinha pede em média <b>${fmt(META / 12)}</b>/mês (<b>${pct.toFixed(0)}%</b> da renda; mês mais pesado ${fmt(maxMes)}).
-    ${pct > 30 ? `É bem acima da sobra de hoje — veja o <b>🧭 Estudo &amp; Plano</b>: vai precisar dos cortes nos ajustáveis
-      e de 13º/extras como <b>depósito extra</b>, principalmente em Jan–Mar com a chegada do Matias.` : ''}</div>`;
-}
-
-function linhaSemana(s, valor) {
+function linhaMes(x, valor) {
   return {
-    ano_mes: s.am, ano: +s.am.slice(0, 4), mes: +s.am.slice(5, 7), origem: 'painel', data: s.ini,
-    categoria: CAT, descricao: `${DESC} · Semana ${pad(s.n)} (${dm(s.ini)} a ${dm(s.fim)})`, responsavel: RESP,
+    ano_mes: x.am, ano: +x.am.slice(0, 4), mes: x.m, origem: 'painel', data: x.venc,
+    categoria: CAT, descricao: `${DESC} · ${nomeMes(x.am)}`, responsavel: RESP,
     valor, pago: 'NÃO', forma_pgto: 'Pix', fonte_conta: CONTA, tipo_pgto: 'Pix', tipo_gasto: 'Fixo',
-    observacao: `Guardar: depositar na caixinha do Nubank até sábado ${dataBR(s.fim)}`, ref: s.ref,
+    observacao: `Guardar: depositar na caixinha do Nubank até ${dataBR(x.venc)}`, ref: x.ref,
   };
 }
 
 // ─── Com o plano criado ───────────────────────────────────────────────────────
 function desenharPainel(el, m) {
   const hoje = hojeLocal();
-  const pct = Math.min(100, m.guardado / META * 100);
-  const falta = r2(META - m.guardado);
-  const pagas = m.semanas.filter(s => s.pago).length;
-  const planejadoAteHoje = r2(m.semanas.filter(s => s.fim < hoje).reduce((a, s) => a + s.valor, 0));
-  const ritmo = r2(m.guardado - planejadoAteHoje);
-  const restantes = m.semanas.filter(s => !s.pago && s.r);
-  const proxima = m.semanas.find(s => s.status === 'futura');
-  const antes = hoje < SEMANAS[0].ini;
+  const meta = num(m.cfg?.meta) || r2(m.comConta.reduce((a, x) => a + x.valor, 0));
+  const pct = Math.min(100, m.guardado / meta * 100);
+  const falta = r2(Math.max(0, meta - m.guardado));
+  const pagas = m.comConta.filter(x => x.pago).length;
+  const previsto = r2(m.comConta.filter(x => x.venc < hoje).reduce((a, x) => a + x.valor, 0));
+  const ritmo = r2(m.guardado - previsto);
+  const mensal = (m.comConta.find(x => !x.pago && x.venc >= hoje) || m.comConta.find(x => !x.pago) || m.comConta.at(-1)).valor;
+  const proxima = m.comConta.find(x => !x.pago && x.status === 'futura');
+  const conta = m.atual || (hoje < m.comConta[0].venc.slice(0, 7) + '-01' ? m.comConta[0] : null);
 
-  const contaSemana = m.atual || (antes ? SEMANAS.map(s => m.semanas.find(x => x.n === s.n))[0] : null);
   el.innerHTML = `
     <div class="cx-topo">
       <div class="cx-prog">
-        <div class="cx-prog-num"><b>${fmt(m.guardado)}</b><span>de ${fmt(META)}</span></div>
+        <div class="cx-prog-num"><b>${fmt(m.guardado)}</b><span>de ${fmt(meta)} em ${_ano}</span></div>
         <div class="cx-prog-bar"><i style="width:${pct}%"></i></div>
-        <div class="cx-prog-sub">${pct.toFixed(1)}% · falta <b>${fmt(falta)}</b> · ${pagas} de ${SEMANAS.length} semanas pagas
+        <div class="cx-prog-sub">${pct.toFixed(1)}% · falta <b>${fmt(falta)}</b> · ${pagas} de ${m.comConta.length} contas pagas
           ${m.extrasPagos ? ` · extras ${fmt(m.extrasPagos)}` : ''}</div>
       </div>
       <div class="lanc-resumo" style="margin:0">
-        <div class="lanc-chip ${ritmo >= 0 ? 'c-ok' : 'c-pend'}"><span>${ritmo >= 0 ? 'Adiantado' : 'Atrasado'} vs plano</span><b>${fmt(Math.abs(ritmo))}</b></div>
+        <div class="lanc-chip"><span>Conta mensal</span><b>${fmt(mensal)}</b><small>todo dia ${m.cfg?.dia_vencimento ?? +m.comConta[0].venc.slice(8)}</small></div>
+        <div class="lanc-chip ${ritmo >= 0 ? 'c-ok' : 'c-pend'}"><span>${ritmo >= 0 ? 'Em dia / adiantado' : 'Atrasado'}</span><b>${fmt(Math.abs(ritmo))}</b></div>
         <div class="lanc-chip ${m.atrasadas.length ? 'c-pend' : 'c-ok'}"><span>Contas atrasadas</span><b>${m.atrasadas.length}</b></div>
       </div>
     </div>
 
-    ${contaSemana ? cardSemana(contaSemana, antes) : `<div class="cx-card"><p>${hoje > SEMANAS.at(-1).fim ? `${ANO} terminou. Guardado: <b>${fmt(m.guardado)}</b>.` : ''}</p></div>`}
+    ${conta ? cardConta(conta, hoje) : hoje > `${_ano}-12-31` ? `<div class="cx-card"><p>${_ano} terminou: guardado <b>${fmt(m.guardado)}</b> de ${fmt(meta)}.</p></div>` : ''}
 
-    ${m.atrasadas.length ? `<div class="cx-card cx-atrasadas"><h3>⚠ Contas atrasadas</h3>
-      ${m.atrasadas.map(s => `<div class="cf-row"><div class="cf-lado">Semana ${pad(s.n)} · ${dm(s.ini)} a ${dm(s.fim)} <b>${fmt(s.valor)}</b></div>
-        <div class="cf-acoes"><button class="btn btn-sm btn-pri" data-sem="${s.n}">✓ Depositei</button></div></div>`).join('')}</div>` : ''}
+    ${m.atrasadas.filter(x => x !== conta).length ? `<div class="cx-card cx-atrasadas"><h3>⚠ Contas atrasadas</h3>
+      ${m.atrasadas.filter(x => x !== conta).map(x => `<div class="cf-row"><div class="cf-lado">${nomeMes(x.am)} · venceu ${dataBR(x.venc)} <b>${fmt(x.valor)}</b></div>
+        <div class="cf-acoes"><button class="btn btn-sm btn-pri" data-mes="${x.m}">✓ Depositei</button></div></div>`).join('')}</div>` : ''}
 
     <div class="cx-card">
-      <h3>As 52 contas de ${ANO} <small>toque numa semana para depositar ou ajustar</small></h3>
-      <div class="cx-leg"><span class="st-paga">paga</span><span class="st-atual">esta semana</span><span class="st-atrasada">atrasada</span><span class="st-futura">a vencer</span></div>
-      <div class="cx-grade">${Array.from({ length: 12 }, (_, i) => {
-        const am = `${ANO}-${pad(i + 1)}`, ss = m.semanas.filter(s => s.am === am);
-        const tot = ss.reduce((a, s) => a + s.valor, 0), pg = ss.filter(s => s.pago).reduce((a, s) => a + s.valor, 0);
-        return `<div class="cx-linha"><div class="cx-lm"><b>${MES_CURTO[i]}</b><small>${fmt(pg)} / ${fmt(tot)}</small></div>
-          <div class="cx-sems">${ss.map(s => `<button class="cx-sem st-${s.status}" data-sem="${s.n}" title="Semana ${s.n}: ${dataBR(s.ini)} a ${dataBR(s.fim)}">
-            <span>S${pad(s.n)} · ${dm(s.ini)}</span><b>${fmt(s.valor)}</b></button>`).join('')}</div></div>`;
-      }).join('')}</div>
+      <h3>As contas de ${_ano} <small>toque num mês para depositar ou ajustar</small></h3>
+      <div class="cx-leg"><span class="st-paga">paga</span><span class="st-atual">este mês</span><span class="st-atrasada">atrasada</span><span class="st-futura">a vencer</span></div>
+      <div class="cx-meses12">${m.meses.map(x => x.r ? `<button class="cx-sem st-${x.status}" data-mes="${x.m}" title="${nomeMes(x.am)} · vence ${dataBR(x.venc)}">
+          <span>${MES_CURTO[x.m - 1]} · dia ${x.venc.slice(8)}</span><b>${fmt(x.valor)}</b>
+          <small>${x.pago ? `✓ ${dataBR(x.r.data_pgto)}` : x.status === 'atrasada' ? 'atrasada' : 'pendente'}</small></button>`
+        : `<div class="cx-sem st-sem"><span>${MES_CURTO[x.m - 1]}</span><b>—</b><small>sem conta</small></div>`).join('')}</div>
       ${m.extras.length ? `<h3 style="margin-top:14px">Depósitos extras</h3>${m.extras.map(r => `<div class="cf-row"><div class="cf-lado">
         <small>${dataBR(r.data_pgto || r.data)}</small> ${esc(r.observacao || 'Extra')} <b>${fmt(r.valor)}</b></div>
         ${_admin ? `<div class="cf-acoes"><button class="btn btn-sm" data-extra-del="${r.id}">Excluir</button></div>` : ''}</div>`).join('')}` : ''}
@@ -262,193 +260,216 @@ function desenharPainel(el, m) {
     <div class="cx-card">
       <h3>Ações</h3>
       <div class="lanc-acoes">
+        <button class="btn" id="cxMeta">✎ Alterar meta de ${_ano}</button>
         <button class="btn" id="cxExtra">＋ Depósito extra (13º, bônus…)</button>
-        <button class="btn" id="cxReeq" ${restantes.length ? '' : 'disabled'}>⚖ Reequilibrar semanas que faltam</button>
         <button class="btn" id="cxIcs">📅 Lembretes no calendário do celular</button>
-        ${_admin ? `<button class="btn" id="cxRefazer">↺ Refazer plano (semanas não pagas)</button>` : ''}
+        ${_admin ? `<button class="btn btn-perigo" id="cxApagar">🗑 Apagar contas pendentes de ${_ano}</button>` : ''}
       </div>
-      <p class="lista-dica">🔔 <b>Lembretes:</b> todo <b>domingo</b> (dia de depositar) e no <b>sábado</b> (último dia) chega um aviso no celular
-        dizendo se a conta da semana já foi paga. Além disso, o menu mostra uma bolinha vermelha em 🐷 quando há conta da semana
-        pendente. O botão 📅 cria os mesmos lembretes no calendário do celular (Google/Apple), caso queira.</p>
-      ${proxima ? `<p class="lista-dica">Próxima conta: Semana ${pad(proxima.n)} (${dataBR(proxima.ini)}) — ${fmt(proxima.valor)}.</p>` : ''}
+      <p class="lista-dica">🔔 <b>Lembretes:</b> no dia 1º de cada mês, 2 dias antes e no dia da conta chega um aviso no celular
+        (e de novo enquanto estiver atrasada). O menu mostra uma bolinha vermelha em 🐷 enquanto a conta do mês estiver pendente.
+        ${proxima ? `<br>Próxima conta: ${nomeMes(proxima.am)} — ${fmt(proxima.valor)} (vence ${dataBR(proxima.venc)}).` : ''}</p>
+      ${pctRenda(mensal)}
     </div>`;
 
-  el.querySelectorAll('[data-sem]').forEach(b => b.addEventListener('click', () => modalSemana(m.semanas.find(s => s.n === +b.dataset.sem))));
+  el.querySelectorAll('[data-mes]').forEach(b => b.addEventListener('click', () => modalMes(m.meses.find(x => x.m === +b.dataset.mes), m)));
   el.querySelectorAll('[data-extra-del]').forEach(b => b.addEventListener('click', async () => {
     if (!await confirmar('Excluir este depósito extra?', { rotulo: 'Excluir', perigo: true })) return;
     const { error } = await sb.from('gastos').delete().eq('id', b.dataset.extraDel);
     if (error) return aviso(error.message, 'erro');
     aviso('Extra excluído'); render();
   }));
-  el.querySelector('#cxExtra').addEventListener('click', modalExtra);
-  el.querySelector('#cxReeq')?.addEventListener('click', () => reequilibrar(true));
-  el.querySelector('#cxIcs').addEventListener('click', modalIcs);
-  el.querySelector('#cxRefazer')?.addEventListener('click', () => modalRefazer(m));
+  el.querySelector('#cxMeta').addEventListener('click', () => modalMeta(m));
+  el.querySelector('#cxExtra').addEventListener('click', () => modalExtra());
+  el.querySelector('#cxIcs').addEventListener('click', () => modalIcs(m));
+  el.querySelector('#cxApagar')?.addEventListener('click', async () => {
+    const pend = m.comConta.filter(x => !x.pago);
+    if (!pend.length) return aviso('Não há contas pendentes', 'erro');
+    if (!await confirmar(`Apagar as <b>${pend.length}</b> contas pendentes de ${_ano}? As já pagas e os extras ficam.`, { rotulo: 'Apagar', perigo: true })) return;
+    const { error } = await sb.from('gastos').delete().in('id', pend.map(x => x.r.id));
+    if (error) return aviso(error.message, 'erro');
+    aviso('Contas pendentes apagadas'); await render(); window.atualizarAlertaCaixinha?.();
+  });
 }
 
-function cardSemana(s, antes) {
-  const cls = s.pago ? 'paga' : s.status;
+function cardConta(x, hoje) {
+  const antes = hoje < `${x.am}-01`;
+  const cls = x.pago ? 'paga' : x.status;
   return `<div class="cx-card cx-semana st-${cls}">
     <div>
-      <div class="cx-sem-tit">${antes ? `Começa no domingo ${dataBR(s.ini)}` : 'Conta desta semana'}</div>
-      <div class="cx-sem-val">${fmt(s.valor)}</div>
-      <div class="cx-sem-sub">Semana ${pad(s.n)} · domingo ${dm(s.ini)} a sábado ${dm(s.fim)} ·
-        ${s.pago ? `✓ depositado em ${dataBR(s.r.data_pgto)}` : `vence <b>sábado ${dm(s.fim)}</b>`}</div>
+      <div class="cx-sem-tit">${antes ? `Primeira conta · ${nomeMes(x.am)}` : `Conta de ${nomeMes(x.am)}`}</div>
+      <div class="cx-sem-val">${fmt(x.valor)}</div>
+      <div class="cx-sem-sub">${x.pago ? `✓ depositado em ${dataBR(x.r.data_pgto)}`
+        : x.status === 'atrasada' ? `<b>atrasada</b> — venceu ${dataBR(x.venc)}` : `vence <b>${dataBR(x.venc)}</b>`} · caixinha do Nubank</div>
     </div>
-    ${s.r ? `<button class="btn ${s.pago ? '' : 'btn-pri'} cx-sem-btn" data-sem="${s.n}">${s.pago ? 'Ver / desfazer' : '✓ Depositei'}</button>` : ''}
+    <button class="btn ${x.pago ? '' : 'btn-pri'} cx-sem-btn" data-mes="${x.m}">${x.pago ? 'Ver / desfazer' : '✓ Depositei'}</button>
   </div>`;
 }
 
-// ─── Depositar / ajustar uma semana ───────────────────────────────────────────
-function modalSemana(s) {
-  if (!s?.r) return;
+// Redistribui o que falta para a meta entre as contas pendentes que ainda não
+// venceram (depois do mês `depoisDe`). Atrasadas ficam como estão.
+async function recalcular(meta, depoisDe = 0) {
+  await carregar(_ano);
+  const m = montar(_ano), hoje = hojeLocal();
+  const alvoM = m.comConta.filter(x => !x.pago && x.m > depoisDe && x.venc >= hoje);
+  const fixas = m.comConta.filter(x => !alvoM.includes(x)).reduce((a, x) => a + x.valor, 0);
+  const alvo = r2(meta - m.extrasPagos - fixas);
+  if (!alvoM.length) return { n: 0 };
+  const novos = dividir(Math.max(0, alvo), alvoM.length);
+  for (let i = 0; i < alvoM.length; i++) {
+    if (Math.abs(alvoM[i].valor - novos[i]) < 0.005) continue;
+    const { error } = await sb.from('gastos').update({ valor: novos[i] }).eq('id', alvoM[i].r.id);
+    if (error) throw error;
+  }
+  return { n: alvoM.length, valor: novos[0] };
+}
+
+function modalMes(x, m) {
+  if (!x?.r) return;
   const hoje = hojeLocal();
-  const dataPadrao = s.r.data_pgto || (hoje < s.ini ? s.ini : hoje);
-  const m = abrirModal({
-    titulo: `🐷 Semana ${pad(s.n)} · ${dm(s.ini)} a ${dm(s.fim)}`, largura: 480,
+  const meta = num(m.cfg?.meta);
+  const md = abrirModal({
+    titulo: `🐷 Caixinha · ${nomeMes(x.am)}`, largura: 480,
     corpo: `<form class="fgrid" onsubmit="return false">
-      <label class="fcampo"><span>Valor (R$)</span><input type="text" inputmode="decimal" name="valor" value="${valorInput(s.valor)}"></label>
-      <label class="fcampo"><span>Data do depósito</span><input type="date" name="data" value="${dataPadrao}"></label>
-      <label class="fspan fcheck"><input type="checkbox" name="reeq" checked> Se o valor mudar, reequilibrar as semanas seguintes para fechar ${fmt(META)}</label>
-      <p class="fspan lista-dica" style="margin:0">${s.pago ? `Depositado em ${dataBR(s.r.data_pgto)}.` : `Conta pendente — vence sábado ${dataBR(s.fim)}.`}
+      <label class="fcampo"><span>Valor (R$)</span><input type="text" inputmode="decimal" name="valor" value="${valorInput(x.valor)}"></label>
+      <label class="fcampo"><span>Data do depósito</span><input type="date" name="data" value="${x.r.data_pgto || hoje}"></label>
+      ${meta ? `<label class="fspan fcheck"><input type="checkbox" name="reeq" checked> Se o valor mudar, ajustar os próximos meses para fechar ${fmt(meta)}</label>` : ''}
+      <p class="fspan lista-dica" style="margin:0">${x.pago ? `Depositado em ${dataBR(x.r.data_pgto)}.` : `Conta pendente — vence ${dataBR(x.venc)}.`}
         Depósito pelo app do Nubank → Caixinhas.</p>
     </form>`,
     botoes: [
       { rotulo: 'Cancelar' },
-      ...(s.pago ? [{ rotulo: 'Desfazer depósito', classe: 'btn-perigo', acao: async f => {
-        const { error } = await sb.from('gastos').update({ pago: 'NÃO', data_pgto: null }).eq('id', s.r.id);
+      ...(x.pago ? [{ rotulo: 'Desfazer depósito', classe: 'btn-perigo', acao: async f => {
+        const { error } = await sb.from('gastos').update({ pago: 'NÃO', data_pgto: null }).eq('id', x.r.id);
         if (error) throw error; f(); aviso('Depósito desfeito'); await render(); window.atualizarAlertaCaixinha?.();
       } }] : [{ rotulo: 'Só ajustar valor', acao: async f => { await salvar(false); f(); } }]),
-      { rotulo: s.pago ? 'Salvar' : '✓ Depositei', classe: 'btn-pri', acao: async f => { await salvar(true); f(); } },
+      { rotulo: x.pago ? 'Salvar' : '✓ Depositei', classe: 'btn-pri', acao: async f => { await salvar(true); f(); } },
     ],
   });
   async function salvar(pagar) {
-    const o = lerForm(m.querySelector('form'));
+    const o = lerForm(md.querySelector('form'));
     const valor = parseValor(o.valor);
     if (!valor || valor <= 0) throw new Error('Informe o valor');
     const patch = { valor };
     if (pagar) { patch.pago = 'SIM'; patch.data_pgto = o.data || hoje; }
-    const { error } = await sb.from('gastos').update(patch).eq('id', s.r.id);
+    const { error } = await sb.from('gastos').update(patch).eq('id', x.r.id);
     if (error) throw error;
-    const mudou = Math.abs(valor - s.valor) >= 0.005;
-    if (mudou && o.reeq) await reequilibrar(false, s.n);
+    if (meta && o.reeq && Math.abs(valor - x.valor) >= 0.005) await recalcular(meta, x.m);
     aviso(pagar ? `Depósito de ${fmt(valor)} registrado 🐷` : 'Valor ajustado');
     await render(); window.atualizarAlertaCaixinha?.();
   }
 }
 
-// Redistribui o que falta para a meta entre as semanas ainda não pagas que vêm
-// depois de `depoisDe` (ou a partir desta semana). Atrasadas ficam como estão.
-async function reequilibrar(perguntar, depoisDe = 0) {
-  await carregar();
-  const m = montar(), hoje = hojeLocal();
-  const alvoSem = m.semanas.filter(s => s.r && !s.pago && s.n > depoisDe && s.fim >= hoje);
-  const fixas = m.semanas.filter(s => s.r && !alvoSem.includes(s)).reduce((a, s) => a + s.valor, 0);
-  const alvo = r2(META - m.extrasPagos - fixas);
-  if (!alvoSem.length) { if (perguntar) aviso('Não há semanas futuras pendentes para reequilibrar', 'erro'); return; }
-  if (alvo <= 0) { if (perguntar) aviso('A meta já está coberta — nada a reequilibrar'); return; }
-  const novos = planoValores(alvoSem, alvo, 'fixo');
-  if (perguntar && !await confirmar(`Dividir o que falta para ${fmt(META)} (${fmt(alvo)}) igualmente entre as <b>${alvoSem.length}</b> semanas pendentes:
-      <b>${fmt(novos[0])}</b> por semana${novos.at(-1) !== novos[0] ? ` (última ${fmt(novos.at(-1))})` : ''}.`, { rotulo: 'Reequilibrar' })) return;
-  for (let i = 0; i < alvoSem.length; i++) {
-    if (Math.abs(alvoSem[i].valor - novos[i]) < 0.005) continue;
-    const { error } = await sb.from('gastos').update({ valor: novos[i] }).eq('id', alvoSem[i].r.id);
-    if (error) throw error;
-  }
-  if (perguntar) { aviso('Semanas reequilibradas'); await render(); }
+function modalMeta(m) {
+  if (_semTabela) return aviso(`Falta rodar o script ${SCRIPT_SQL} no Supabase`, 'erro');
+  const hoje = hojeLocal();
+  const metaAtual = num(m.cfg?.meta) || r2(m.comConta.reduce((a, x) => a + x.valor, 0));
+  const diaAtual = m.cfg?.dia_vencimento ?? +m.comConta[0].venc.slice(8);
+  const md = abrirModal({
+    titulo: `✎ Meta de ${_ano}`, largura: 500,
+    corpo: `<form class="fgrid" onsubmit="return false">
+      <label class="fcampo"><span>Meta do ano (R$)</span><input type="text" inputmode="decimal" name="meta" value="${valorInput(metaAtual)}"></label>
+      <label class="fcampo"><span>Dia da conta no mês</span><input type="number" name="dia" min="1" max="28" value="${diaAtual}"></label>
+      <div class="fspan fprev" id="cxMetaPrev"></div>
+    </form>`,
+    botoes: [{ rotulo: 'Cancelar' }, { rotulo: 'Salvar', classe: 'btn-pri', acao: async f => {
+      const o = lerForm(md.querySelector('form'));
+      const meta = parseValor(o.meta), dia = Math.min(28, Math.max(1, parseInt(o.dia) || diaAtual));
+      if (!meta || meta <= 0) throw new Error('Informe a meta');
+      const { error } = await sb.from('caixinha_metas').upsert({ ano: _ano, meta, dia_vencimento: dia,
+        mes_inicio: m.cfg?.mes_inicio ?? m.comConta[0].m, atualizado_em: new Date().toISOString() }, { onConflict: 'ano' });
+      if (error) throw error;
+      if (dia !== diaAtual) {        // muda o vencimento das contas pendentes
+        for (const x of m.comConta.filter(x => !x.pago)) {
+          const venc = `${x.am}-${pad(dia)}`;
+          const { error: e2 } = await sb.from('gastos').update({ data: venc, observacao: `Guardar: depositar na caixinha do Nubank até ${dataBR(venc)}` }).eq('id', x.r.id);
+          if (e2) throw e2;
+        }
+      }
+      const r = await recalcular(meta);
+      f(); aviso(r.n ? `Meta salva: ${r.n} conta(s) de ${fmt(r.valor)}` : 'Meta salva'); await render(); window.atualizarAlertaCaixinha?.();
+    } }],
+  });
+  const prev = () => {
+    const o = lerForm(md.querySelector('form'));
+    const meta = parseValor(o.meta) || 0;
+    const pend = m.comConta.filter(x => !x.pago && x.venc >= hoje);
+    const fixas = m.comConta.filter(x => !pend.includes(x)).reduce((a, x) => a + x.valor, 0);
+    const resto = r2(meta - m.extrasPagos - fixas);
+    md.querySelector('#cxMetaPrev').innerHTML = !pend.length ? 'Não há contas futuras pendentes para ajustar.'
+      : resto <= 0 ? `Com essa meta, o que já foi pago/atrasado já cobre: as ${pend.length} contas futuras ficam em R$ 0,00.`
+      : `As <b>${pend.length}</b> contas que ainda vão vencer passam a <b>${fmt(dividir(resto, pend.length)[0])}</b> por mês
+        (já guardado ${fmt(m.guardado)}${m.atrasadas.length ? `, atrasadas ${fmt(m.atrasadas.reduce((a, x) => a + x.valor, 0))}` : ''}).`;
+  };
+  md.querySelector('form').addEventListener('input', prev);
+  prev();
 }
 
 function modalExtra() {
   const hoje = hojeLocal();
-  const m = abrirModal({
+  const meta = num(metaDo(_ano)?.meta);
+  const md = abrirModal({
     titulo: '＋ Depósito extra na caixinha', largura: 480,
     corpo: `<form class="fgrid" onsubmit="return false">
       <label class="fcampo"><span>Valor (R$)</span><input type="text" inputmode="decimal" name="valor" placeholder="0,00"></label>
-      <label class="fcampo"><span>Data</span><input type="date" name="data" value="${hoje}"></label>
+      <label class="fcampo"><span>Data</span><input type="date" name="data" value="${hoje.startsWith(String(_ano)) ? hoje : `${_ano}-01-01`}"></label>
       <label class="fcampo fspan"><span>Origem</span><input type="text" name="obs" placeholder="Ex.: 13º, bônus, venda…"></label>
-      <label class="fspan fcheck"><input type="checkbox" name="reeq" checked> Diminuir as semanas que faltam (mantendo a meta de ${fmt(META)})</label>
+      ${meta ? `<label class="fspan fcheck"><input type="checkbox" name="reeq"> Diminuir as contas dos próximos meses (mantendo a meta de ${fmt(meta)})</label>
+      <p class="fspan lista-dica" style="margin:0">Deixe desmarcado para o extra ficar <b>a mais</b> que a meta.</p>` : ''}
     </form>`,
     botoes: [{ rotulo: 'Cancelar' }, { rotulo: 'Registrar', classe: 'btn-pri', acao: async f => {
-      const o = lerForm(m.querySelector('form'));
+      const o = lerForm(md.querySelector('form'));
       const valor = parseValor(o.valor);
       if (!valor || valor <= 0) throw new Error('Informe o valor');
       const d = o.data || hoje, am = d.slice(0, 7);
       const { error } = await sb.from('gastos').insert({
         ano_mes: am, ano: +am.slice(0, 4), mes: +am.slice(5, 7), origem: 'painel', data: d, data_pgto: d, pago: 'SIM',
         categoria: CAT, descricao: `${DESC} · Depósito extra`, responsavel: RESP, valor, forma_pgto: 'Pix', fonte_conta: CONTA,
-        tipo_pgto: 'Pix', tipo_gasto: 'Pontual', observacao: (o.obs || '').trim() || 'Depósito extra', ref: `${PREFIXO}:extra:${Date.now()}`,
+        tipo_pgto: 'Pix', tipo_gasto: 'Pontual', observacao: (o.obs || '').trim() || 'Depósito extra', ref: `${prefixo(_ano)}:extra:${Date.now()}`,
       });
       if (error) throw error;
-      if (o.reeq) await reequilibrar(false);
+      if (meta && o.reeq) await recalcular(meta);
       f(); aviso(`Extra de ${fmt(valor)} guardado 🐷`); await render();
     } }],
   });
 }
 
-function modalRefazer(m) {
-  const pend = m.semanas.filter(s => s.r && !s.pago);
-  const alvo = r2(META - m.guardado);
-  const sem = pend.map(s => ({ ...s }));
-  abrirModal({
-    titulo: '↺ Refazer plano', largura: 520,
-    corpo: `<p class="confirma-txt">Recalcula as <b>${pend.length}</b> semanas ainda não pagas para somarem o que falta
-      (<b>${fmt(alvo)}</b>). As semanas pagas e os extras não mudam.</p>
-      <div class="cx-modos" style="margin-top:10px">
-        <label class="cx-modo"><input type="radio" name="rmodo" value="fixo" checked><b>Valor fixo</b>
-          <span>${pend.length ? fmt(planoValores(sem, Math.max(alvo, 0.01), 'fixo')[0]) : '—'} por semana</span></label>
-      </div>`,
-    botoes: [{ rotulo: 'Cancelar' }, { rotulo: 'Refazer', classe: 'btn-pri', acao: async f => {
-      if (!pend.length || alvo <= 0) throw new Error('Nada a refazer');
-      const novos = planoValores(sem, alvo, 'fixo');
-      for (let i = 0; i < pend.length; i++) {
-        const { error } = await sb.from('gastos').update({ valor: novos[i] }).eq('id', pend[i].r.id);
-        if (error) throw error;
-      }
-      f(); aviso('Plano refeito'); await render();
-    } }],
-  });
-}
-
 // ─── Lembretes no calendário (.ics) ───────────────────────────────────────────
-function modalIcs() {
-  const m = abrirModal({
+function modalIcs(m) {
+  const md = abrirModal({
     titulo: '📅 Lembretes no calendário', largura: 500,
-    corpo: `<p class="confirma-txt">Baixa um arquivo de calendário com um lembrete por semana. Abra no celular
+    corpo: `<p class="confirma-txt">Baixa um arquivo de calendário com as contas pendentes de ${_ano}. Abra no celular
       (ou importe no Google Agenda / Calendário do iPhone) e os avisos tocam sozinhos.</p>
       <form class="fgrid" onsubmit="return false" style="margin-top:10px">
-        <label class="fcampo"><span>Domingo, às</span><input type="time" name="hDom" value="09:00"></label>
-        <label class="fspan fcheck"><input type="checkbox" name="sab" checked> Também no sábado (último dia), às
-          <input type="time" name="hSab" value="10:00" style="width:110px;margin-left:6px"></label>
-        <label class="fspan fcheck"><input type="checkbox" name="soPend" checked> Só semanas ainda não pagas</label>
+        <label class="fcampo"><span>Horário</span><input type="time" name="hora" value="09:00"></label>
+        <label class="fspan fcheck"><input type="checkbox" name="antes" checked> Também 2 dias antes do vencimento</label>
       </form>
-      <p class="lista-dica" style="margin-top:8px">O valor vai no título do lembrete. Se você reequilibrar o plano, baixe de novo.</p>`,
+      <p class="lista-dica" style="margin-top:8px">O valor vai no título. Se mudar a meta, baixe de novo.</p>`,
     botoes: [{ rotulo: 'Cancelar' }, { rotulo: '⬇ Baixar .ics', classe: 'btn-pri', acao: async f => {
-      const o = lerForm(m.querySelector('form'));
-      await carregar();
-      const ss = montar().semanas.filter(s => s.r && (!o.soPend || !s.pago) && s.fim >= hojeLocal());
-      if (!ss.length) throw new Error('Nenhuma semana pendente');
-      baixar(`caixinha-40k-${ANO}.ics`, gerarIcs(ss, o.hDom || '09:00', o.sab ? (o.hSab || '10:00') : null), 'text/calendar');
-      f(); aviso(`${ss.length} semana(s) no calendário`);
+      const o = lerForm(md.querySelector('form'));
+      const lista = m.comConta.filter(x => !x.pago && x.venc >= hojeLocal());
+      if (!lista.length) throw new Error('Nenhuma conta pendente a vencer');
+      baixar(`caixinha-${_ano}.ics`, gerarIcs(lista, o.hora || '09:00', !!o.antes), 'text/calendar');
+      f(); aviso(`${lista.length} conta(s) no calendário`);
     } }],
   });
 }
 
-// Horário de Brasília (UTC−3, sem horário de verão) → UTC, com minutos a somar
+// Horário de Brasília (UTC−3, sem horário de verão) → UTC
 const utc = (d, hm, mais = 0) => { const [h, mi] = hm.split(':').map(Number);
   return new Date(Date.parse(d + 'T00:00:00Z') + ((h + 3) * 60 + mi + mais) * 6e4).toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z'; };
 const icsTxt = s => s.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\n/g, '\\n');
 const brl = v => (+v).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });   // sem a máscara 👁
-export function gerarIcs(semanas, hDom, hSab) {
+const menosDias = (d, n) => new Date(Date.parse(d + 'T00:00:00Z') - n * 864e5).toISOString().slice(0, 10);
+export function gerarIcs(lista, hora, antes) {
   const agora = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z';
-  const ev = (uid, d, hm, tit, desc) => ['BEGIN:VEVENT', `UID:${uid}@osclauss`, `DTSTAMP:${agora}`, `DTSTART:${utc(d, hm)}`,
-    `DTEND:${utc(d, hm, 15)}`, `SUMMARY:${icsTxt(tit)}`, `DESCRIPTION:${icsTxt(desc)}`,
+  const ev = (uid, d, tit, desc) => ['BEGIN:VEVENT', `UID:${uid}@osclauss`, `DTSTAMP:${agora}`, `DTSTART:${utc(d, hora)}`,
+    `DTEND:${utc(d, hora, 15)}`, `SUMMARY:${icsTxt(tit)}`, `DESCRIPTION:${icsTxt(desc)}`,
     'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsTxt(tit)}`, 'TRIGGER:PT0M', 'END:VALARM', 'END:VEVENT'];
-  const linhas = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//OsClauss//Caixinha 40k//PT-BR', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH',
-    'X-WR-CALNAME:Caixinha 40k'];
-  semanas.forEach(s => {
-    const desc = `Semana ${pad(s.n)} (${dm(s.ini)} a ${dm(s.fim)}): depositar ${brl(s.valor)} na caixinha do Nubank e marcar como pago no painel.`;
-    linhas.push(...ev(`${s.ref}-dom`, s.ini, hDom, `🐷 Caixinha 40k: depositar ${brl(s.valor)} (S${pad(s.n)})`, desc));
-    if (hSab) linhas.push(...ev(`${s.ref}-sab`, s.fim, hSab, `🐷 Último dia: caixinha ${brl(s.valor)} (S${pad(s.n)})`, desc + ' Hoje é o último dia da semana.'));
+  const linhas = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//OsClauss//Caixinha//PT-BR', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH', 'X-WR-CALNAME:Caixinha'];
+  lista.forEach(x => {
+    const desc = `${nomeMes(x.am)}: depositar ${brl(x.valor)} na caixinha do Nubank (vence ${dataBR(x.venc)}) e marcar como pago no painel.`;
+    if (antes) linhas.push(...ev(`${x.ref}-antes`, menosDias(x.venc, 2), `🐷 Caixinha: ${brl(x.valor)} vence em 2 dias`, desc));
+    linhas.push(...ev(`${x.ref}-venc`, x.venc, `🐷 Caixinha: depositar ${brl(x.valor)} hoje`, desc));
   });
   linhas.push('END:VCALENDAR');
   return linhas.join('\r\n') + '\r\n';
